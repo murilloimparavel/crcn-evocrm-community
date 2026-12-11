@@ -60,6 +60,40 @@ class Adapter(unittest.TestCase):
         a.promote(self.client,self.release,self.health,self.smoke,self.private_dir)
         self.client.set_compose.assert_called_once_with(self.release['candidate_compose'])
         self.health.wait.assert_called_once_with(self.images);self.smoke.assert_called_once()
+
+    def test_selective_promotion_changes_only_crm_worker_and_frontend(self):
+        targets = {'evocrm_crm', 'evocrm_crm_sidekiq', 'evocrm_frontend'}
+        images = {name: 'ghcr.io/murilloimparavel/crcn-release-' +
+                  ('frontend' if name == 'evocrm_frontend' else 'crm') + '@sha256:' + '3' * 64
+                  for name in targets}
+        candidate = yaml.safe_load(self.current)
+        for name, image in images.items():
+            candidate['services'][name]['image'] = image
+        release = {'resource': a.RESOURCE, 'targets': targets, 'images': images,
+                   'expected_compose_sha256': a.compose_hash(self.current),
+                   'previous_compose': self.current,
+                   'candidate_compose': yaml.safe_dump(candidate)}
+        self.client.application_only = True
+        a.promote(self.client, release, self.health, self.smoke, self.private_dir)
+        self.client.set_compose.assert_called_once_with(release['candidate_compose'])
+        self.assertEqual(self.client.start_application.call_args_list,
+                         [unittest.mock.call(name) for name in ('evocrm_crm', 'evocrm_crm_sidekiq', 'evocrm_frontend')])
+        self.assertEqual(self.health.wait.call_count, 4)
+
+    def test_selective_promotion_rejects_non_target_changes(self):
+        targets = {'evocrm_crm', 'evocrm_crm_sidekiq', 'evocrm_frontend'}
+        images = {name: 'ghcr.io/murilloimparavel/crcn-release-crm@sha256:' + '3' * 64 for name in targets}
+        candidate = yaml.safe_load(self.current)
+        for name, image in images.items():
+            candidate['services'][name]['image'] = image
+        candidate['services']['evocrm_core']['image'] = 'attacker/core@sha256:' + '4' * 64
+        release = {'resource': a.RESOURCE, 'targets': targets, 'images': images,
+                   'expected_compose_sha256': a.compose_hash(self.current),
+                   'previous_compose': self.current,
+                   'candidate_compose': yaml.safe_dump(candidate)}
+        with self.assertRaisesRegex(a.DeploymentError, 'non-application service'):
+            a.promote(self.client, release, self.health, self.smoke, self.private_dir)
+        self.client.set_compose.assert_not_called()
     def test_environment_only_change_is_deployed_and_smoke_checked(self):
         release=a.plan(self.current,self.old)
         candidate=yaml.safe_load(release['candidate_compose'])

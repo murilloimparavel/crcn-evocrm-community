@@ -37,10 +37,17 @@ def read_private(path):
 
 
 def validate_request(data):
-    if not isinstance(data, dict) or set(data) != {'schema_version', 'release_sha', 'images'}:
+    if not isinstance(data, dict) or set(data) != {'schema_version', 'release_sha', 'sources', 'images'}:
         raise ValueError('Unexpected release request fields')
-    if data['schema_version'] != 1 or not isinstance(data['release_sha'], str) or not re.fullmatch('[0-9a-f]{40}', data['release_sha']):
+    if data['schema_version'] != 2 or not isinstance(data['release_sha'], str) or not re.fullmatch('[0-9a-f]{40}', data['release_sha']):
         raise ValueError('Full release SHA required')
+    sources = data['sources']
+    if not isinstance(sources, dict) or set(sources) != set(COMPONENTS.values()):
+        raise ValueError('Exact component source revision set required')
+    if any(not isinstance(sha, str) or not re.fullmatch('[0-9a-f]{40}', sha) for sha in sources.values()):
+        raise ValueError('Full component source revisions required')
+    if sources['gateway'] != data['release_sha']:
+        raise ValueError('Gateway source must match the release commit')
     images = data['images']
     if not isinstance(images, dict) or set(images) != REQUIRED:
         raise ValueError('Exact application service set required')
@@ -79,10 +86,19 @@ def require_current_main(config, request):
 
 def verify_candidate(request, folder, log):
     for image in sorted(set(request['images'].values())):
+        component = next(COMPONENTS[service] for service, ref in request['images'].items() if ref == image)
         subprocess.run(['docker', 'pull', image], check=True, stdout=log, stderr=subprocess.STDOUT, timeout=600)
-        revision = subprocess.check_output(['docker', 'image', 'inspect', '--format', '{{index .Config.Labels "org.opencontainers.image.revision"}}', image], text=True).strip()
-        if revision != request['release_sha']:
-            raise ValueError('Image revision does not match the approved main commit')
+        labels = json.loads(subprocess.check_output(
+            ['docker', 'image', 'inspect', '--format', '{{json .Config.Labels}}', image], text=True))
+        expected_repository = 'https://github.com/murilloimparavel/' + {
+            'auth': 'evo-auth-service-community', 'crm': 'evo-ai-crm-community',
+            'core': 'evo-ai-core-service-community', 'processor': 'evo-ai-processor-community',
+            'runtime': 'evo-bot-runtime', 'frontend': 'sofia-central-frontend',
+            'gateway': 'crcn-evocrm-community'}[component]
+        if (labels.get('org.opencontainers.image.revision') != request['sources'][component] or
+                labels.get('org.opencontainers.image.source') != expected_repository or
+                labels.get('io.crcn.component.revision') != request['sources'][component]):
+            raise ValueError('Image provenance does not match the pinned component source')
     subprocess.run(['python3', str(STAGING / 'staging-cycle.py'), '--candidate', str(folder / 'candidate-request.json')],
                    check=True, stdout=log, stderr=subprocess.STDOUT, timeout=1500)
     qa = json.loads((STAGING / 'cycle-result.json').read_text())
@@ -177,21 +193,27 @@ def main():
     os.umask(0o077)
     if os.geteuid() != 0:
         raise ValueError('Use the installed restricted host executor')
-    config = read_private(ROOT / 'config.json')
     data = sys.stdin.read(65537)
     if len(data) > 65536:
         raise ValueError('Release request too large')
     request = json.loads(data)
     validate_request(request)
+    if sys.argv[1:] == ['--rehearse']:
+        # CI staging credentials use a separate config and lock; this branch
+        # never reads production deployment configuration or invokes its hooks.
+        config = read_private(STAGING / 'rehearsal-config.private.json')
+        with (STAGING / 'rehearsal.lock').open('a') as stage_lock:
+            fcntl.flock(stage_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            require_current_main(config, request)
+            (STAGING / 'candidate-request.json').write_text(json.dumps(request))
+            os.chmod(STAGING / 'candidate-request.json', 0o600)
+            with (STAGING / 'rehearsal.private.log').open('a') as log:
+                verify_candidate(request, STAGING, log)
+            print(json.dumps({'release_sha': request['release_sha'], 'result': 'qa-passed-staging-stopped'}))
+        return
+    config = read_private(ROOT / 'config.json')
     with (ROOT / 'deployment.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if sys.argv[1:] == ['--rehearse']:
-            require_current_main(config, request)
-            (ROOT / 'candidate-request.json').write_text(json.dumps(request))
-            with (ROOT / 'rehearsal.private.log').open('a') as log:
-                verify_candidate(request, ROOT, log)
-            print(json.dumps({'release_sha': request['release_sha'], 'result': 'qa-passed-staging-stopped'}))
-            return
         if len(sys.argv) != 1:
             raise ValueError('Unsupported executor operation')
         execute(request, config, ROOT)

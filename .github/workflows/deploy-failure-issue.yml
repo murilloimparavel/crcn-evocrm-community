@@ -1,0 +1,139 @@
+name: Report deployment workflow failure
+on:
+  workflow_dispatch: {}
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_run:
+    workflows: ["CRM selective repull", "Main release candidate"]
+    types: [completed]
+permissions:
+  issues: write
+concurrency:
+  group: deploy-issue-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+jobs:
+  report:
+    if: >-
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.head_branch == 'main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Open one issue per failed run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+          SOURCE_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]]
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          marker="<!-- deploy-run:$RUN_ID -->"
+          existing=$(gh api --paginate --slurp "repos/$GH_REPO/issues?state=all&per_page=100" --jq '[.[][] | select((.body // "") | contains("'"$marker"'"))] | length')
+          if [ "$existing" -gt 0 ]; then exit 0; fi
+          body=$(mktemp)
+          trap 'rm -f "$body"' EXIT
+          printf '%s\n\nFalha detectada no workflow de publicação. Verifique o estado real e eventuais registros de reconciliação antes de repetir o deploy.\n\nCommit: `%s`\nExecução: %s\n' "$marker" "$SOURCE_SHA" "$RUN_URL" > "$body"
+          gh issue create --title "Falha de deploy: execução $RUN_ID" --body-file "$body"
+  monitor:
+    if: github.event_name == 'schedule' && vars.EVOCRM_MONITOR_ENABLED == 'true'
+    environment: production
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Check public CRM endpoints
+        id: probes
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --retry 1 --retry-delay 5 --retry-all-errors --max-time 15 https://api-crm.caldasindica.com/health/ready >/dev/null
+          curl --fail --silent --show-error --retry 1 --retry-delay 5 --retry-all-errors --max-time 15 https://crm.caldasindica.com/login >/dev/null
+      - name: Read active container versions
+        id: version
+        continue-on-error: true
+        env:
+          DEPLOY_KEY: ${{ secrets.DEPLOY_EXECUTOR_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_EXECUTOR_KNOWN_HOSTS }}
+          DEPLOY_HOST: ${{ vars.DEPLOY_EXECUTOR_HOST }}
+          DEPLOY_PORT: ${{ vars.DEPLOY_EXECUTOR_PORT }}
+        run: |
+          set -euo pipefail
+          test -n "$DEPLOY_KEY" && test -n "$DEPLOY_KNOWN_HOSTS" && test -n "$DEPLOY_HOST"
+          umask 077
+          printf '%s\n' "$DEPLOY_KEY" > "$RUNNER_TEMP/key"
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$RUNNER_TEMP/known_hosts"
+          trap 'rm -f "$RUNNER_TEMP/key" "$RUNNER_TEMP/known_hosts"' EXIT
+          ssh -T -p "${DEPLOY_PORT:-22}" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$RUNNER_TEMP/known_hosts" -i "$RUNNER_TEMP/key" "evocrm-deploy@$DEPLOY_HOST" selective-status > "$RUNNER_TEMP/release-status.json"
+          python3 -c 'import json,os,re; d=json.load(open(os.environ["RUNNER_TEMP"]+"/release-status.json")); assert d["healthy"]; s=d["services"]; f=open(os.environ["GITHUB_OUTPUT"],"a"); [f.write(k+"="+s[n]["image_id"]+"\n") for k,n in (("crm_image","evocrm_crm"),("frontend_image","evocrm_frontend")) if re.fullmatch(r"sha256:[a-f0-9]{64}",s[n]["image_id"])]'
+      - name: Open or update one incident issue
+        if: steps.probes.outcome == 'failure' || steps.version.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          CRM_IMAGE: ${{ steps.version.outputs.crm_image }}
+          FRONTEND_IMAGE: ${{ steps.version.outputs.frontend_image }}
+        run: |
+          set -euo pipefail
+          marker='<!-- evocrm-public-probe -->'
+          issue=$(gh api --paginate --slurp "repos/$GH_REPO/issues?state=open&per_page=100" --jq '[.[][] | select((.body // "") | contains("'"$marker"'")) | .number][0] // empty')
+          body=$(mktemp)
+          trap 'rm -f "$body"' EXIT
+          printf '%s\n\nHealth check público ou leitura da versão ativa falhou. Nenhum log ou dado de cliente foi incluído.\n\nCRM image ID: %s\nFrontend image ID: %s\nExecução: https://github.com/%s/actions/runs/%s\n' "$marker" "${CRM_IMAGE:-unknown}" "${FRONTEND_IMAGE:-unknown}" "$GH_REPO" "$RUN_ID" > "$body"
+          if [ -n "$issue" ]; then
+            gh issue edit "$issue" --body-file "$body"
+          else
+            gh issue create --title 'Incidente EvoCRM: health check público falhou' --body-file "$body"
+          fi
+  monitor-staging:
+    if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && vars.EVOCRM_STAGING_MONITOR_ENABLED == 'true'
+    environment: staging
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Read staging service health and versions
+        id: status
+        continue-on-error: true
+        env:
+          DEPLOY_KEY: ${{ secrets.STAGING_MONITOR_EXECUTOR_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.STAGING_MONITOR_EXECUTOR_KNOWN_HOSTS }}
+          DEPLOY_HOST: ${{ vars.STAGING_MONITOR_EXECUTOR_HOST }}
+          DEPLOY_PORT: ${{ vars.STAGING_MONITOR_EXECUTOR_PORT }}
+        run: |
+          set -euo pipefail
+          test -n "$DEPLOY_KEY" && test -n "$DEPLOY_KNOWN_HOSTS" && test -n "$DEPLOY_HOST"
+          umask 077
+          printf '%s\n' "$DEPLOY_KEY" > "$RUNNER_TEMP/key"
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$RUNNER_TEMP/known_hosts"
+          trap 'rm -f "$RUNNER_TEMP/key" "$RUNNER_TEMP/known_hosts"' EXIT
+          for attempt in 1 2 3; do
+            if ssh -T -p "${DEPLOY_PORT:-22}" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$RUNNER_TEMP/known_hosts" -i "$RUNNER_TEMP/key" "evocrm-stage-monitor@$DEPLOY_HOST" staging-status > "$RUNNER_TEMP/staging-status.json" 2>/dev/null && \
+              python3 -c 'import json,os,re,sys; d=json.load(open(os.environ["RUNNER_TEMP"]+"/staging-status.json")); assert d["resource"] == "w3ic7aoj22xbx6ljsb7evu6f"; sys.exit(0) if d["state"] in ("idle","cycle-in-progress") and d["healthy"] else None; assert d["state"] == "active" and d["healthy"] and d["sidekiq_ready"]; s=d["services"]; f=open(os.environ["GITHUB_OUTPUT"],"a"); [f.write(k+"="+s[n]["image_id"]+"\n") for k,n in (("crm_image","evocrm_crm"),("frontend_image","evocrm_frontend")) if re.fullmatch(r"sha256:[a-f0-9]{64}",s[n]["image_id"])]'; then
+              exit 0
+            fi
+            [[ "$attempt" -eq 3 ]] || sleep 10
+          done
+          echo 'Staging health check failed three consecutive times.' >&2
+          exit 1
+      - name: Open or update one staging incident issue
+        if: steps.status.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          CRM_IMAGE: ${{ steps.status.outputs.crm_image }}
+          FRONTEND_IMAGE: ${{ steps.status.outputs.frontend_image }}
+        run: |
+          set -euo pipefail
+          marker='<!-- evocrm-staging-probe -->'
+          issue=$(gh api --paginate --slurp "repos/$GH_REPO/issues?state=open&per_page=100" --jq '[.[][] | select((.body // "") | contains("'"$marker"'")) | .number][0] // empty')
+          body=$(mktemp)
+          trap 'rm -f "$body"' EXIT
+          printf '%s\n\nA verificação isolada de saúde/versão do staging ou o heartbeat Sidekiq falhou. Nenhum log ou dado de cliente foi incluído.\n\nCRM image ID: %s\nFrontend image ID: %s\nExecução: https://github.com/%s/actions/runs/%s\n' "$marker" "${CRM_IMAGE:-unknown}" "${FRONTEND_IMAGE:-unknown}" "$GH_REPO" "$RUN_ID" > "$body"
+          if [ -n "$issue" ]; then
+            gh issue edit "$issue" --body-file "$body"
+          else
+            gh issue create --title 'Incidente EvoCRM: saúde do staging falhou' --body-file "$body"
+          fi

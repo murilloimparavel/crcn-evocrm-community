@@ -1,0 +1,95 @@
+import importlib.util
+from pathlib import Path
+import unittest
+
+path = Path(__file__).resolve().parents[2] / 'scripts/deploy/selective-request.py'
+spec = importlib.util.spec_from_file_location('selective_request', path)
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+
+
+class ManifestTest(unittest.TestCase):
+    def setUp(self):
+        item = {'source_sha': 'a' * 40, 'digest': 'sha256:' + 'b' * 64}
+        self.request = {'schema_version': 2, 'release_sha': 'e' * 40,
+                        'crm': dict(item), 'frontend': dict(item)}
+
+    def test_accepts_complete_manifest(self):
+        self.assertEqual(module.validate(self.request), self.request)
+
+    def test_immutable_references_use_fixed_repositories(self):
+        refs = module.immutable_references(self.request)
+        self.assertEqual(refs['crm'], module.REPOSITORIES['crm'] + '@' + self.request['crm']['digest'])
+        self.assertEqual(refs['frontend'], module.REPOSITORIES['frontend'] + '@' + self.request['frontend']['digest'])
+
+    def test_duplicate_keys_are_rejected_at_any_depth(self):
+        for raw in ('{"schema_version":2,"schema_version":2}',
+                    '{"crm":{"digest":"a","digest":"b"}}'):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                module.parse(raw)
+
+    def test_input_limit_counts_utf8_bytes(self):
+        with self.assertRaises(ValueError):
+            module.parse('"' + 'é' * 2048 + '"')
+
+    def test_rejects_commands_and_unexpected_components(self):
+        for key in ('command', 'postgres'):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                module.validate({**self.request, key: 'anything'})
+
+    def test_rejects_unpinned_images_and_missing_component(self):
+        for request in ({**self.request, 'frontend': {'source_sha': 'a' * 40, 'digest': 'latest'}},
+                        {'schema_version': 2, 'release_sha': 'e' * 40, 'crm': self.request['crm']}):
+            with self.subTest(request=request), self.assertRaises(ValueError):
+                module.validate(request)
+
+    def test_staging_changes_only_selected_services(self):
+        baseline = {name: 'sha256:' + 'c' * 64 for name in module.SERVICES}
+        candidates = {'crm': 'sha256:' + 'd' * 64, 'frontend': 'sha256:' + 'e' * 64}
+        result = module.staging_candidate(self.request, baseline, candidates)['images']
+        self.assertEqual(result['evocrm_crm'], candidates['crm'])
+        self.assertEqual(result['evocrm_crm_sidekiq'], candidates['crm'])
+        self.assertEqual(result['evocrm_frontend'], candidates['frontend'])
+        for name in module.SERVICES - {'evocrm_crm', 'evocrm_crm_sidekiq', 'evocrm_frontend'}:
+            self.assertEqual(result[name], baseline[name])
+        self.assertEqual(baseline['evocrm_crm'], 'sha256:' + 'c' * 64)
+
+    def test_rejects_baseline_missing_services(self):
+        with self.assertRaises(ValueError):
+            module.staging_candidate(self.request, {}, {'crm': 'sha256:' + 'd' * 64,
+                                                         'frontend': 'sha256:' + 'e' * 64})
+
+    def test_selective_compose_changes_exactly_three_images(self):
+        import yaml
+        services = {name: {'image': 'example/' + name + ':latest', 'restart': 'always'}
+                    for name in module.SERVICES}
+        raw = yaml.safe_dump({'services': services}, sort_keys=False)
+        candidate = yaml.safe_load(module.selective_compose(raw, self.request))['services']
+        changed = {name for name in services if candidate[name] != services[name]}
+        self.assertEqual(changed, {'evocrm_crm', 'evocrm_crm_sidekiq', 'evocrm_frontend'})
+        self.assertEqual(candidate['evocrm_crm']['image'], module.REPOSITORIES['crm'] + '@' + self.request['crm']['digest'])
+
+    def test_evidence_gate_requires_matching_fresh_backup_and_staging(self):
+        import datetime as dt
+        import hashlib
+        import json
+        now = dt.datetime.now(dt.timezone.utc)
+        backup = {'release_sha': self.request['crm']['source_sha'], 'roundtrip_verified': True,
+                  'database_restore_verified': True, 'offsite_verified': True,
+                  'verified_at': now.isoformat()}
+        manifest_sha = hashlib.sha256(json.dumps(self.request, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        staging = {'release_manifest_sha256': manifest_sha, 'qa_passed': True,
+                   'contract_qa_passed': True, 'rollback_rehearsed': True, 'stopped': True}
+        self.assertTrue(module.verify_evidence(self.request, backup, staging, True, now))
+        staging['release_manifest_sha256'] = 'f' * 64
+        with self.assertRaises(ValueError):
+            module.verify_evidence(self.request, backup, staging, True, now)
+
+    def test_evidence_gate_rejects_same_vps_backup_without_offsite_proof(self):
+        import datetime as dt
+        now = dt.datetime.now(dt.timezone.utc)
+        backup = {'release_sha': self.request['crm']['source_sha'], 'roundtrip_verified': True,
+                  'database_restore_verified': True, 'offsite_verified': False,
+                  'verified_at': now.isoformat()}
+        with self.assertRaises(ValueError):
+            module.verify_evidence(self.request, backup, {}, True, now)

@@ -14,8 +14,10 @@ if sys.argv[1:] == ['access-check']:
                       'baseline_approved': config.get('baseline_approved') is True}))
 elif sys.argv[1:] == ['crm-repull']:
     os.execv('/usr/bin/python3', ['python3', str(ROOT / 'bin/crm-repull-executor.py')])
-elif sys.argv[1:] == ['rehearse']:
-    os.execv('/usr/bin/python3', ['python3', str(ROOT / 'bin/release-executor.py'), '--rehearse'])
+elif sys.argv[1:] == ['selective-status']:
+    os.execv('/usr/bin/python3', ['python3', str(ROOT / 'bin/selective-status.py')])
+elif sys.argv[1:] == ['selective-promote']:
+    os.execv('/usr/bin/python3', ['python3', str(ROOT / 'bin/selective-production.py')])
 elif len(sys.argv) == 1:
     os.execv('/usr/bin/python3', ['python3', str(ROOT / 'bin/release-executor.py')])
 else:
