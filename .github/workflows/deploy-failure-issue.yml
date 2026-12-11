@@ -31,7 +31,7 @@ jobs:
           [[ "$RUN_ID" =~ ^[0-9]+$ ]]
           [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
           marker="<!-- deploy-run:$RUN_ID -->"
-          existing=$(gh api --paginate --slurp "repos/$GH_REPO/issues?state=all&per_page=100" --jq '[.[][] | select((.body // "") | contains("'"$marker"'"))] | length')
+          existing=$(gh api --paginate --slurp "repos/$GH_REPO/issues?state=all&per_page=100" | python3 -c 'import json,sys; marker=sys.argv[1]; pages=json.load(sys.stdin); print(sum(1 for page in pages for issue in page if marker in (issue.get("body") or "")))' "$marker")
           if [ "$existing" -gt 0 ]; then exit 0; fi
           body=$(mktemp)
           trap 'rm -f "$body"' EXIT
@@ -78,7 +78,7 @@ jobs:
         run: |
           set -euo pipefail
           marker='<!-- evocrm-public-probe -->'
-          issue=$(gh api --paginate --slurp "repos/$GH_REPO/issues?state=open&per_page=100" --jq '[.[][] | select((.body // "") | contains("'"$marker"'")) | .number][0] // empty')
+          issue=$(gh api --paginate --slurp "repos/$GH_REPO/issues?state=open&per_page=100" | python3 -c 'import json,sys; marker=sys.argv[1]; pages=json.load(sys.stdin); matches=[issue["number"] for page in pages for issue in page if marker in (issue.get("body") or "")]; print(matches[0] if matches else "")' "$marker")
           body=$(mktemp)
           trap 'rm -f "$body"' EXIT
           printf '%s\n\nHealth check público ou leitura da versão ativa falhou. Nenhum log ou dado de cliente foi incluído.\n\nCRM image ID: %s\nFrontend image ID: %s\nExecução: https://github.com/%s/actions/runs/%s\n' "$marker" "${CRM_IMAGE:-unknown}" "${FRONTEND_IMAGE:-unknown}" "$GH_REPO" "$RUN_ID" > "$body"
@@ -128,7 +128,7 @@ jobs:
         run: |
           set -euo pipefail
           marker='<!-- evocrm-staging-probe -->'
-          issue=$(gh api --paginate --slurp "repos/$GH_REPO/issues?state=open&per_page=100" --jq '[.[][] | select((.body // "") | contains("'"$marker"'")) | .number][0] // empty')
+          issue=$(gh api --paginate --slurp "repos/$GH_REPO/issues?state=open&per_page=100" | python3 -c 'import json,sys; marker=sys.argv[1]; pages=json.load(sys.stdin); matches=[issue["number"] for page in pages for issue in page if marker in (issue.get("body") or "")]; print(matches[0] if matches else "")' "$marker")
           body=$(mktemp)
           trap 'rm -f "$body"' EXIT
           printf '%s\n\nA verificação isolada de saúde/versão do staging ou o heartbeat Sidekiq falhou. Nenhum log ou dado de cliente foi incluído.\n\nCRM image ID: %s\nFrontend image ID: %s\nExecução: https://github.com/%s/actions/runs/%s\n' "$marker" "${CRM_IMAGE:-unknown}" "${FRONTEND_IMAGE:-unknown}" "$GH_REPO" "$RUN_ID" > "$body"

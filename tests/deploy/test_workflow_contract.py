@@ -134,7 +134,9 @@ class MonitoringWorkflowContract(unittest.TestCase):
         self.assertIn('deploy-run:$RUN_ID', run)
         self.assertIn('--paginate', run)
         self.assertIn('--slurp', run)
-        self.assertIn('(.body // "")', run)
+        self.assertIn('json.load(sys.stdin)', run)
+        self.assertNotIn('--slurp "repos/$GH_REPO/issues?state=all&per_page=100" --jq', run)
+        self.assertIn('issue.get("body") or ""', run)
         self.assertIn('gh issue create', run)
 
     def test_service_monitor_is_opt_in_and_excludes_logs_or_customer_data(self):
