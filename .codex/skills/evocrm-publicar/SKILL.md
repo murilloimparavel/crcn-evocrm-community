@@ -1,111 +1,89 @@
 ---
 name: evocrm-publicar
-description: Publicar alterações do EvoCRM com validação de origem, imagens e ambiente de destino. Use para preparar ou executar publicação de um módulo, release coordenada, deploy ou repull no Coolify.
+description: Preparar, acompanhar e validar publicações do EvoCRM via GitHub Actions e executor restrito na VPS. Use para releases de módulos, staging, deploy coordenado, rollback e diagnóstico de workflows.
 ---
 
 # Publicar EvoCRM CRCN
 
-Use esta skill para levar uma alteração autorizada até o ambiente solicitado, confirmar qual artefato foi publicado e verificar o serviço. Diferencie publicação de imagem, atualização de container e release coordenada da stack.
+Use esta skill para conduzir uma publicação autorizada até um resultado verificável. O fluxo principal usa GitHub Actions para CI, build de imagens imutáveis e QA em staging; um executor SSH restrito na VPS executa apenas operações allowlisted. A skill deve preparar a mudança, acompanhar o run até um estado terminal e validar o ambiente real. Um push, imagem publicada ou resposta de aceite não prova que o serviço foi atualizado.
 
-## Limites do projeto
+## 1. Definir o escopo e preparar a mudança
 
-- Leia o `AGENTS.md` e os documentos operacionais atuais antes de qualquer operação remota. Este agregador mantém Compose, workflows, documentação e integração; código de aplicação pertence ao repositório do módulo.
-- Antes de Git remoto em um módulo, confira `git remote -v`. Só use os repositórios `murilloimparavel` listados no `README.md`. Não use `upstream`, não opere em `evolution-foundation/*` e não avance gitlinks em lote.
-- Não publique, crie releases, faça deploy, altere Coolify ou force repull sem pedido explícito para a ação e o destino. Uma autorização anterior vale somente para o escopo que ela descreveu.
-- Não altere `.env`, secrets, volumes ou dados de produção como parte de uma publicação rotineira. Nunca revele tokens, valores de ambiente, logs com dados pessoais ou arquivos privados.
+- Identifique os módulos, serviço, ambiente, comportamento esperado e autorização. `staging` é o destino padrão para ensaios. Produção exige pedido explícito para produção.
+- Leia `AGENTS.md`, esta skill, `docs/CHECKLIST-DEPLOY-SELETIVO.md`, `docs/PRODUCTION-DEPLOYMENT.md`, o workflow atual e os scripts correspondentes. Revalide os estados remotos; notas históricas não demonstram o estado atual.
+- Confira `git status`, diff, branch e remote. Preserve mudanças existentes; use worktree limpo quando necessário. Não inclua `.env`, segredos, dados de clientes, dumps ou snapshots.
+- Código de aplicação pertence ao repositório do módulo. No agregador, altere workflows, Compose, scripts operacionais, documentação e integração. Antes de qualquer Git remoto em módulo, confirme o remote autorizado em `README.md`; opere somente em `murilloimparavel`, sem `upstream` ou `evolution-foundation/*`.
+- Revise cada gitlink individualmente. Nunca avance módulos em lote. Confirme o SHA do gitlink, checks do módulo e alterações incluídas desde a versão anterior.
+- Para uma mudança maior, converta o escopo em work item/weight do agente de codificação: registre objetivo, arquivos/módulos, critérios de aceite, checks, riscos, gates e evidências. Aguarde a implementação e revisão terminarem; a weight organiza trabalho, mas não aprova deploy nem substitui CI, staging ou autorização.
+- Se a mudança for somente frontend, valide localmente build, testes e navegação nos fluxos afetados. Não invente uma URL de staging: confirme no Coolify/VPS se existe endpoint público para o frontend de staging. Se não existir, documente que a navegação foi validada localmente e que no VPS foram verificadas imagem, health e integração disponível. Não use produção como ambiente de teste.
 
-## Descobrir o fluxo aplicável
+## 2. Escolher o fluxo
 
-1. Identifique componente, repositório de origem, branch/commit, ambiente e ação pedida. Confira `git status`, diff, branch e remote sem descartar mudanças locais. Se o checkout estiver sujo ou tiver configuração Git anormal, preserve o estado e use um worktree limpo quando necessário.
-2. Leia o workflow que constrói a imagem e o workflow de deploy correspondente. Push, publicação de imagem, mudança de gitlink, release e ativação do container são etapas diferentes. Não presuma deploy automático.
-3. Para detalhes da instância `vps-caldas`, use `.codex/skills/coolify-caldas/SKILL.md`. Confirme o UUID e o serviço específico antes de qualquer escrita. Não confunda a aplicação isolada `sofia-central-frontend` com a stack EvoCRM do agregador.
+Consulte `.github/workflows/auto-release.yml` e confirme os gatilhos atuais antes de agir.
 
-### Acessar VPS e Coolify
+- **Preparar staging sem promover:** em `main`, use `workflow_dispatch` de `Main release candidate`. Esse caminho constrói artefatos e executa QA/rollback isolados no staging; não deve promover produção. É o caminho explícito para ensaio manual.
+- **Fluxo automático:** um push em `main` após CI bem-sucedido pode iniciar a release coordenada. O workflow pode continuar até o job de produção se as condições e flags atuais permitirem. Antes de fazer merge/push, confira flags, Environments e autorização de produção. Não trate um push como staging-only sem verificar o YAML e as variáveis atuais.
+- **Repull de um módulo ou release seletiva:** use somente o workflow e executor específicos que estejam implementados, revisados e ensaiados. Confirme o alvo exato, o digest e quais serviços serão recriados. Não substitua um fluxo seletivo por promoção da stack completa.
+- Não mova tags como `teste` ou `latest` sem instrução explícita. Prefira digests imutáveis. Registre e confira tags protegidas antes e depois quando o pedido incluir preservá-las.
 
-- `vps-caldas` é um alias SSH definido no ambiente autenticado do host. Use `ssh vps-caldas` para abrir uma sessão ou execute um comando remoto entre aspas. Não copie chave privada nem substitua esse alias por IP/usuário presumidos.
-- Para confirmar acesso sem abrir shell: `ssh -o BatchMode=yes -o ConnectTimeout=10 vps-caldas 'hostname'`. Se falhar, pare e reporte o problema de conectividade/autenticação; não procure nem imprima chaves.
-- Use SSH para consultar Docker e arquivos operacionais autorizados. Prefira saída limitada com `docker ps`, `docker service ls`, `docker inspect --format` ou `docker service inspect --format`. Não despeje `docker inspect` completo, `docker compose config` renderizado, arquivos `.env` ou logs amplos, pois podem conter segredos ou dados de clientes.
-- A skill `coolify-caldas` é o runbook operacional local em `.codex/skills/coolify-caldas/SKILL.md`. Ela documenta a API REST do painel `https://cy.caldasindica.com` e como usar SSH. Não é um binário nem deve ser interpretada como autorização para escrever.
-- Para ler a API Coolify, carregue `COOLIFY_API_KEY` e `COOLIFY_BASE_URL` do `.env` privado em um cliente que os consuma sem imprimir valores. Use `Authorization: Bearer` e filtre a resposta para os campos necessários. Nunca coloque o token em argumentos, no histórico do shell ou na resposta.
-- Para Compose gerenciado pelo Coolify, confirme primeiro o service UUID e leia a configuração por API/UI. O Compose efetivo pode estar em `/data/coolify/services/<service-uuid>/docker-compose.yml`; trate-o como gerado pelo Coolify. Não edite esse arquivo diretamente por SSH, pois a alteração pode divergir do estado salvo no painel ou ser sobrescrita.
+## 3. Disparar e acompanhar pelo GH CLI
 
-### Qual Compose está em uso
-
-- `docker-compose.yml` é o ambiente local de desenvolvimento: constrói serviços a partir dos submódulos e usa `.env` local. Validar sua sintaxe com `docker compose config --quiet` não publica nem altera produção.
-- O recurso EvoCRM observado em produção é um Service Compose do Coolify, não uma Application vinculada automaticamente ao Git. O Compose efetivo guardado pelo Coolify pode divergir de ambos os arquivos locais. Inspecione Coolify e containers reais antes de concluir qual stack ou imagem está ativa.
-- `docker compose` atua no projeto/contexto Docker selecionado; não use comandos locais esperando que alterem o Coolify. `docker stack deploy` altera uma stack Swarm e não é equivalente ao redeploy de um único serviço Coolify.
-- Antes de qualquer escrita, confirme o modo real do recurso, imagens, volumes, redes, variáveis por nome (sem seus valores), dependências e rollback. Preserve nomes/mapeamentos de volumes e credenciais existentes.
-
-## Publicar um módulo
-
-- Trabalhe no repositório do módulo e confirme que o remote é o autorizado no `README.md` do agregador.
-- Revise branch, diff e CI para o commit exato. Use o workflow documentado do módulo para publicar GHCR; confirme conclusão e tag/digest publicados.
-- Atualizar a imagem no registry não atualiza o container. Faça o deploy/repull somente se isso foi solicitado para o ambiente identificado. Após a operação, inspecione a imagem e o estado do container e rode o health check/smoke test adequado.
-- Se o módulo integrar uma release coordenada, atualize somente o gitlink explicitamente aprovado e revise `git diff --submodule=log` e a compatibilidade do Compose.
-
-## Analisar workflows e imagens com `gh`
-
-Execute `gh` no ambiente autenticado do host conforme o `AGENTS.md`. Confirme `gh auth status` sem mostrar token. Para o agregador, use `murilloimparavel/crcn-evocrm-community`; para um módulo, use somente o repositório `murilloimparavel` correspondente listado no README.
-
-Inspecione execuções recentes do workflow e o SHA associado:
+Execute `gh` no host autenticado segundo o `AGENTS.md`; nunca imprima tokens. Confirme repositório, branch e SHA antes do disparo.
 
 ```bash
+gh auth status
+gh workflow list --repo murilloimparavel/crcn-evocrm-community
 gh run list --repo murilloimparavel/crcn-evocrm-community --workflow auto-release.yml --limit 10
-gh run view <run-id> --repo murilloimparavel/crcn-evocrm-community \
-  --json name,workflowName,status,conclusion,headSha,url
 ```
 
-Um run verde comprova apenas o que aquele workflow executou. Na main após o PR #14, `auto-release.yml` parte de CI concluído com sucesso em push na main, confere os gitlinks, constrói imagens por digest e executa QA em staging antes da promoção. Publicar imagens não implica deploy. Consulte o estado real da flag, do executor e de cada job antes de concluir que houve promoção.
-
-Consulte tags e versões do pacote GHCR pelo GitHub API usando `gh` (a conta precisa de acesso `read:packages`):
+Para ensaio manual, confira que `main` contém o commit desejado e dispare somente o workflow/documentado input vigente:
 
 ```bash
-gh api --paginate \
-  users/murilloimparavel/packages/container/sofia-central-frontend/versions \
-  --jq '.[] | {created_at, tags: .metadata.container.tags}'
+gh workflow run auto-release.yml --repo murilloimparavel/crcn-evocrm-community --ref main
+gh run list --repo murilloimparavel/crcn-evocrm-community --workflow auto-release.yml --limit 5
+gh run watch <run-id> --repo murilloimparavel/crcn-evocrm-community --exit-status
+gh run view <run-id> --repo murilloimparavel/crcn-evocrm-community \
+  --json name,workflowName,status,conclusion,headSha,url,jobs
 ```
 
-Troque o nome do pacote pelo componente em análise. Isso confirma versões/tags conhecidas pelo registry, não que o container as esteja executando. Correlacione o `sha-...` com o SHA da release e o run que construiu a imagem. Não conclua que `latest` é a versão atual sem consultar a referência/digest no registry e no runtime.
+Use `gh run watch` ou consulta periódica até `completed`; não declare sucesso enquanto estiver `queued` ou `in_progress`. Se falhar, inspecione os jobs e logs relevantes com `gh run view <run-id> --log-failed`, filtrando e resumindo sem copiar segredos, tokens, variáveis ou dados pessoais. Se a API de logs estiver indisponível, consulte os jobs individualmente. Não repita uma execução ambígua antes de verificar se o executor está ocupado ou se a operação anterior alterou o estado.
 
-GH CLI ajuda a consultar Actions e metadados do pacote; não inspeciona camadas nem prova sozinho o digest OCI executado. Para consultar digest e plataformas no registry, use `docker buildx imagetools inspect ghcr.io/murilloimparavel/<pacote>:<tag>` com autenticação Docker já configurada. Se for necessário confirmar o label OCI de revisão, faça pull do artefato pretendido e consulte somente `org.opencontainers.image.revision` com `docker image inspect --format`; não imprima todos os labels, ambiente ou configuração.
+Verifique explicitamente:
 
-## Publicar a stack coordenada
+1. O run usou o SHA esperado e o evento/branch autorizado.
+2. CI, testes, build, scan e proveniência passaram; os jobs necessários não foram ignorados inesperadamente.
+3. As imagens publicadas têm digests imutáveis e revisões de origem iguais aos gitlinks aprovados.
+4. `qa-on-vps` concluiu staging, QA de contrato, rollback ensaiado e limpeza, com recibo vinculado ao hash do manifesto.
+5. O job de promoção está ausente/bloqueado em um ensaio staging-only, ou concluiu sob autorização explícita de produção.
+6. O workflow de falha/issues terminou; uma issue é alerta para investigação, não prova de rollback ou recuperação.
 
-### Executor seletivo e staging (agregador EvoCRM)
+## 4. Validar a VPS e o Coolify
 
-Use `docs/CHECKLIST-DEPLOY-SELETIVO.md` como fonte de gates e evidências para o fluxo CRM + Sidekiq + frontend. Só marque um item com evidência da execução identificada por commit/digest. Testes locais e um ensaio manual anterior não comprovam o executor/workflow atual.
+- Para a VPS `vps-caldas`, siga `.codex/skills/coolify-caldas/SKILL.md`. Confirme alias, host, serviço/UUID e ambiente antes de consultar ou escrever. Não adivinhe URL, UUID, usuário ou serviço.
+- Para status sem segredos, consulte o workflow de monitoramento e o comando SSH somente leitura adequado (`staging-status` ou `selective-status`). As chaves de staging são separadas das de produção, com host key fixada e forced commands. Não use uma chave de monitor para deploy.
+- Valide status do ciclo, serviços esperados, health, heartbeat do Sidekiq, versão/digest em execução, recibo atual e se o staging foi parado após o ensaio. `idle` pode ser saudável; um ciclo em progresso requer aguardar e consultar novamente.
+- Não despeje `.env`, `docker inspect` completo, `docker compose config` renderizado ou logs amplos. Limite a leitura a nomes de variáveis, labels, IDs/digests, status e linhas estritamente necessárias.
+- Para frontend, procure a URL de staging na configuração/labels do Coolify e confirme que ela aponta ao recurso isolado. Se não houver URL, não fabrique hostname nem teste a URL de produção como substituto. Valide localmente e no staging os endpoints/serviços disponíveis; registre a lacuna de navegação pública.
 
-- `auto-release.yml` tem dois caminhos: `workflow_dispatch` em `main` executa build/QA somente no staging; o caminho automático de CI bem-sucedido em push de `main` pode chegar aos jobs de produção, sujeitos às flags e environments. Preserve `teste` e use referências por digest.
-- Staging usa `evocrm-stage-deploy` para `selective-stage`/`rehearse` e `evocrm-stage-monitor` para apenas `staging-status`. Os forced commands devem ser fixos, sem shell/TTY/forwarding, com host key fixada e sudoers limitados aos dispatchers root-owned. Confira as contas e fingerprints no host, não presuma instalação pelo código local.
-- Configure chaves distintas em GitHub Environment `staging`: `STAGING_DEPLOY_EXECUTOR_KEY`, `STAGING_DEPLOY_EXECUTOR_KNOWN_HOSTS`, host/porta como vars. Nunca reutilize chave de produção, registre valores no repositório ou peça segredo no chat. Rotação autorizada para staging não autoriza IAM/S3 nem produção.
-- O monitor de staging deve tratar `idle` e `cycle-in-progress` como estados normais, validar a stack ativa/heartbeat por labels fixas e emitir issues deduplicadas sem logs/dados de clientes. Teste `issues: write` e deduplicação em repositório apropriado antes de habilitar.
-- O full-release carrega SHAs de origem por módulo; compare labels OCI com o gitlink correspondente, não compare todo módulo ao SHA do agregador. Exija atestado/proveniência que o build realmente fornece e manifesto imutável.
-- Antes de alegar prontidão, execute no staging o workflow com artefatos reais, funcionalidade de contato duplicado, worker, backup/restore isolado, falhas injetadas e rollback. Se credenciais, host key, GHCR, issue permissions ou executor instalado faltarem, deixe o gate fechado e atualize o checklist.
-- Backup no mesmo VPS com `offsite_verified=false` não satisfaz o gate de promoção que exige cópia externa. Para staging, declare claramente a limitação e não altere produção para contorná-la.
+## 5. Regras de segurança e gates
 
-- Leia `docs/PRODUCTION-DEPLOYMENT.md`, `.github/workflows/auto-release.yml` e os scripts de `scripts/deploy/` na main atual. O PR #14 removeu `deploy-production.yml`; não use esse workflow nem suponha que ele ainda é o gate ativo.
-- O workflow de release só considera CI bem-sucedido de push na main do próprio repositório. Ele verifica gitlinks, constrói e examina imagens por digest, executa QA e ensaio de rollback em staging e usa um executor SSH restrito para promoção. A promoção exige `PRODUCTION_DEPLOY_ENABLED=true`, Environment `production`, QA e gates do executor; confirme o estado atual, não presuma aprovação ou prontidão.
-- O executor prevê backup verificado, drain, migrations controladas, deploy pelo Coolify, health checks, smoke test e rollback da aplicação. Não restaure o banco automaticamente. Confirme que os hooks estão instalados e ensaiados e que o resultado corresponde ao SHA candidato. O workflow `deploy-access-check.yml` comprova apenas acesso ao executor.
-- O fluxo promove a stack por digests imutáveis e não faz repull isolado do CRM mantendo `latest`. Revise cada gitlink individualmente; não avance módulos em lote. Não habilite a flag para contornar falhas, nem use SSH ou API para contornar os gates da promoção coordenada.
-- Na última verificação após o PR #14, a flag estava `false` e o candidato falhou por divergência entre gitlinks e main de módulos. Isso é evidência histórica: consulte novamente antes de agir.
+- Não faça deploy, release, repull, alteração no Coolify ou promoção sem autorização explícita para o ambiente. Autorização para staging não autoriza produção, IAM/S3 ou alteração de tags.
+- Não contorne flags, Environments, executor, lock, pinning de host key ou validações. Se um gate falhar, preserve o estado e explique a causa com evidência.
+- Confirme backup recente, checksum, restauração isolada e adequação ao candidato. Backup `same_vps=true` com `offsite_verified=false` não satisfaz gate que exija cópia externa. Não restaure banco automaticamente durante rollback de aplicação.
+- Resultado parcial, timeout, perda de conexão ou divergência de estado exige reconciliação read-only. Pare novas tentativas até determinar o estado real. Rollback de imagem só pelo procedimento aprovado; não reverta esquema/dados sem procedimento específico.
+- Para produção, o workflow deve exigir o Environment/gates atuais, backup verificável, staging aprovado para o mesmo manifesto/digest, baseline saudável, migration compatibility, health e smoke. Uma autorização anterior limitada a staging não vale para produção.
+- A criação de issue deve ser deduplicada e conter apenas run, commit, fase e estado sanitizado. Nunca inclua logs brutos, dados de clientes ou segredos.
 
-## Repull de um módulo sem trocar a tag
+## 6. Relatar e atualizar evidências
 
-- Para reconstruir o procedimento de contatos de 11/12/2026, leia `docs/DEPLOY-SELETIVO-LICOES-2026-12-11.md` quando disponível. O ensaio manual demonstrou uma opção operacional, não um executor automatizado aprovado. Confirme que o mecanismo atual está instalado e ensaiado antes de reutilizá-lo em produção.
-- Preserve explicitamente quaisquer tags protegidas pelo pedido; inventarie-as antes e depois. Faça drain do Sidekiq conferindo `quiet` e `busy` sem misturar logs à saída usada na comparação. Em erro ou timeout, reconcilie o estado real e confirme que o worker voltou a consumir.
+Registre no checklist o SHA do agregador, revisões de cada módulo, run URL/ID, digests, resultado por fase, recibo/manifesto, status observado na VPS, validações locais de frontend, backup/rollback e tags preservadas. Marque apenas itens comprovados naquela execução; separe evidências históricas das atuais.
 
-- Identifique o serviço, ambiente e escopo autorizados. Confira a configuração efetiva do Coolify e os containers, dependências, volumes, comandos de boot, migrations e imagem atual. Consulte `coolify-caldas` para acesso.
-- Compare o digest atual da tag no registry com o artefato e commit solicitados. `latest` pode mudar entre o pedido e o pull; se não apontar para a versão pedida, pare e informe a divergência. Não mova a tag no registry sem autorização específica.
-- O fluxo atual da main não fornece executor revisado para repull somente de CRM e Sidekiq preservando `latest`. Não use a promoção da stack como substituto. Consulte a documentação e o estado atual para verificar se esse executor foi implementado e ensaiado; caso contrário, relate a limitação e o trabalho necessário para habilitá-lo.
-- Quando houver mecanismo aplicável e autorizado, confirme backup e rollback, aplique somente ao escopo solicitado, aguarde conclusão e verifique digest em execução, saúde e fluxo funcional. HTTP 2xx de aceite ou container `running` não comprova deploy saudável. Se houver falha ou resultado ambíguo, interrompa novas tentativas e siga o procedimento revisado de reconciliação e rollback.
+No resumo final, diferencie:
 
-## Relato de conclusão
+- **CI validado:** checks do SHA passaram.
+- **imagem publicada:** registry contém o artefato imutável.
+- **staging validado:** executor confirmou manifesto, QA e rollback no ambiente isolado.
+- **produção promovida:** executor concluiu e versão/digest em execução foram verificados.
+- **serviço funcional:** smoke/fluxo crítico e health passaram.
 
-Registre o componente e ambiente, repositório/branch/SHA, imagem/tag/digest, workflow e estado, resultado pós-deploy, health check e rollback disponível ou limitação. Diferencie claramente:
-
-- **imagem publicada**: registry contém o artefato;
-- **deploy solicitado**: mecanismo aceitou/iniciou a operação;
-- **container atualizado**: runtime executa a referência/digest esperado;
-- **serviço validado**: health check e fluxo crítico passaram.
-
-Nunca declare sucesso com base apenas em push, workflow enfileirado, resposta 2xx ou tag configurada.
+Não chame um estado de deploy concluído apenas porque houve push, run verde parcial, workflow enfileirado, HTTP 2xx, imagem publicada ou container `running`. Se a navegação do frontend não pôde ser testada por falta de URL de staging, diga isso explicitamente.
