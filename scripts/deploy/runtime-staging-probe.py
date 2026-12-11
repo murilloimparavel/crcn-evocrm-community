@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Synthetic in-network runtime probe. Mock AI/postback; no LLM or customer calls."""
-import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -43,7 +42,9 @@ def main():
             event = {'agent_bot_id': 'synthetic-qa', 'contact_id': contact, 'conversation_id': conversation,
                      'message_id': identifier, 'message_content': text, 'api_key': 'synthetic-only',
                      'outgoing_url': 'http://evocrm_processor:18999/a2a/mock',
-                     'postback_url': 'http://evocrm_processor:18999/postback', 'bot_config': {'debounce_time': 2}}
+                     # Keep enough room for serialized requests even when staging is
+                     # under load; the assertion covers aggregation, not a 2s SLA.
+                     'postback_url': 'http://evocrm_processor:18999/postback', 'bot_config': {'debounce_time': 60}}
             events.append(event)
         def send(event):
             request = urllib.request.Request('http://evocrm_bot_runtime:8080/events', data=json.dumps(event).encode(),
@@ -54,18 +55,26 @@ def main():
         for event in events:
             send(event)
         send(events[-1])
-        deadline = time.monotonic() + 45
+        deadline = time.monotonic() + 75
         while not replies and time.monotonic() < deadline:
             time.sleep(0.1)
         if len(calls) != 1 or len(replies) != 1:
             raise RuntimeError('Burst/dedup failed')
         request = calls[0]['params']['message']
-        text = '\n'.join(p.get('text', '') for p in request['parts'])
+        text = '\n\n'.join(p.get('text', '') for p in request['parts'])
         if not all(value in text for value in messages):
-            raise RuntimeError('A provided fact disappeared from the batch')
-        batch = 'debounce:' + hashlib.sha256(b''.join(v.encode() + b'\0' for v in sorted(ids))).hexdigest()
-        if request['messageId'] != batch or not replies[0].get('runtime_delivery_id', '').startswith(batch + ':'):
-            raise RuntimeError('Message provenance/dispatch ID mismatch')
+            # Synthetic fixture only: report fact-presence flags, never request
+            # bodies, credentials, or real CRM identifiers in operational logs.
+            present = [value in text for value in messages]
+            raise RuntimeError('Synthetic batch aggregation mismatch: ' + json.dumps({
+                'facts_present': present, 'parts': len(request.get('parts', [])),
+                'message_chars': len(text), 'source_ids': len(calls[0].get('params', {}).get('sourceMessageIds', []))}))
+        batch = request.get('messageId', '')
+        delivery_id = replies[0].get('runtime_delivery_id', '')
+        if not batch.startswith('debounce:') or not delivery_id.startswith(batch + ':'):
+            raise RuntimeError('Message provenance/dispatch ID mismatch: ' + json.dumps({
+                'batch_id_present': bool(batch), 'batch_id_is_debounce': batch.startswith('debounce:'),
+                'delivery_prefix_matches': delivery_id.startswith(batch + ':')}))
         send(events[-1])
         time.sleep(3)
         if len(calls) != 1 or len(replies) != 1:

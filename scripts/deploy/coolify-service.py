@@ -215,6 +215,9 @@ def _promote(client, release, health, smoke, state_dir):
         raise DeploymentError('Production mutations are disabled')
     if release['resource'] != getattr(client, 'resource', RESOURCE):
         raise DeploymentError('Release/client resource mismatch')
+    targets = frozenset(release.get('targets', REQUIRED))
+    if not targets or not targets.issubset(REQUIRED) or set(release.get('images', {})) != targets:
+        raise DeploymentError('Exact approved target set required')
     previous = client.current()
     if compose_hash(previous) != release['expected_compose_sha256']:
         raise DeploymentError('Coolify configuration drifted after the approved snapshot')
@@ -229,7 +232,7 @@ def _promote(client, release, health, smoke, state_dir):
         os.fsync(stream.fileno())
     previous_doc = yaml.safe_load(previous)
     candidate_doc = yaml.safe_load(release['candidate_compose'])
-    previous_images = {s: previous_doc['services'][s]['image'] for s in REQUIRED}
+    previous_images = {s: previous_doc['services'][s]['image'] for s in targets}
     if not isinstance(candidate_doc, dict) or not isinstance(candidate_doc.get('services'), dict):
         raise DeploymentError('Invalid candidate Compose')
     if set(candidate_doc['services']) != set(previous_doc['services']):
@@ -239,11 +242,15 @@ def _promote(client, release, health, smoke, state_dir):
     }:
         raise DeploymentError('Candidate changes shared Compose configuration')
     if any(candidate_doc['services'][s] != previous_doc['services'][s]
-           for s in set(previous_doc['services']) - REQUIRED):
+           for s in set(previous_doc['services']) - targets):
         raise DeploymentError('Candidate changes a non-application service')
-    if any(candidate_doc['services'][s].get('image') != release['images'][s] for s in REQUIRED):
+    if any(candidate_doc['services'][s].get('image') != release['images'][s] for s in targets):
         raise DeploymentError('Candidate images differ from the release manifest')
-    changed = {name for name in REQUIRED
+    if targets != REQUIRED and any(
+            {k: v for k, v in candidate_doc['services'][s].items() if k != 'image'} !=
+            {k: v for k, v in previous_doc['services'][s].items() if k != 'image'} for s in targets):
+        raise DeploymentError('Candidate changes target service configuration beyond images')
+    changed = {name for name in targets
                if previous_doc['services'][name] != candidate_doc['services'][name]}
     if not changed:
         health.wait(previous_images)

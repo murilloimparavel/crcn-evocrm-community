@@ -65,9 +65,10 @@ def build(folder, sha):
             raise ValueError(f'{name}: unexpected source repository')
         if source_sha != pinned_source_sha(name, sha):
             raise ValueError(f'{name}: image source differs from the pinned release input')
-        components[name] = image
-    return {'schema_version': 1, 'release_sha': sha,
-            'images': {service: components[name] for name, services in MAP.items() for service in services}}
+        components[name] = {'image': image, 'source_sha': source_sha}
+    return {'schema_version': 2, 'release_sha': sha,
+            'sources': {name: components[name]['source_sha'] for name in MAP},
+            'images': {service: components[name]['image'] for name, services in MAP.items() for service in services}}
 
 
 if __name__ == '__main__':

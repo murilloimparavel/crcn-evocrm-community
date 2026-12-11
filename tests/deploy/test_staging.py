@@ -19,6 +19,18 @@ class StagingIsolation(unittest.TestCase):
     def test_accepts_internal_stack(self):
         staging.validate(self.document, self.network)
 
+    def test_isolates_compose_without_declared_networks(self):
+        document = {'services': {'postgres': {'healthcheck': {'test': ['CMD', 'true']}},
+                                 'crm': {'healthcheck': {'test': ['CMD', 'true']}}},
+                    'volumes': {'postgres_data': {}, 'crm_data': {}}}
+        staging.isolate_compose(document)
+        self.assertEqual(document['networks'], {staging.RESOURCE: {'external': True, 'name': staging.RESOURCE}})
+        self.assertEqual(document['volumes']['postgres_data']['name'], staging.RESOURCE + '_postgres_data')
+        self.assertEqual(document['volumes']['crm_data']['name'], staging.RESOURCE + '_crm_data')
+        self.assertEqual(document['services']['postgres']['networks'], [staging.RESOURCE])
+        self.assertEqual(document['services']['crm']['networks'], [staging.RESOURCE])
+        staging.validate(document, self.network)
+
     def test_rejects_external_network(self):
         self.network['Internal'] = False
         with self.assertRaises(ValueError): staging.validate(self.document, self.network)
@@ -102,6 +114,30 @@ class StagingFailureCleanup(unittest.TestCase):
             self.assertFalse(any('down' in args or '--volumes' in args for args in calls))
 
 class CleanupOwnership(unittest.TestCase):
+    def test_resolves_container_by_exact_compose_project_and_service_labels(self):
+        from unittest.mock import patch
+        identifier = 'a' * 64
+        with patch.object(staging.subprocess, 'check_output', return_value=(identifier + '\n').encode()) as output:
+            self.assertEqual(staging.service_container('postgres'), identifier)
+        self.assertEqual(output.call_args.args[0], [
+            'docker', 'ps', '-q', '--filter', 'label=com.docker.compose.project=' + staging.RESOURCE,
+            '--filter', 'label=com.docker.compose.service=postgres',
+        ])
+
+    def test_rejects_ambiguous_staging_service_container(self):
+        from unittest.mock import patch
+        with patch.object(staging.subprocess, 'check_output', return_value=b'abc123\ndef456\n'):
+            with self.assertRaisesRegex(RuntimeError, 'exactly one'):
+                staging.service_container('postgres')
+
+    def test_candidate_fingerprint_binds_receipt_to_exact_manifest_bytes(self):
+        import hashlib
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            candidate = Path(directory) / 'candidate.json'
+            candidate.write_bytes(b'{"images":{"crm":"sha256:abc"}}')
+            self.assertEqual(staging.candidate_fingerprint(candidate), hashlib.sha256(candidate.read_bytes()).hexdigest())
+
     def test_stops_only_project_scoped_container_ids_and_verifies_empty(self):
         from unittest.mock import patch
         with patch.object(staging, 'command') as command, \

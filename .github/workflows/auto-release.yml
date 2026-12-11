@@ -4,6 +4,9 @@ on:
     workflows: [CI]
     types: [completed]
     branches: [main]
+  workflow_dispatch: {}
+env:
+  RELEASE_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
 permissions:
   contents: read
 concurrency:
@@ -12,10 +15,11 @@ concurrency:
 jobs:
   runtime-qa:
     if: >-
-      github.event.workflow_run.conclusion == 'success' &&
-      github.event.workflow_run.event == 'push' &&
-      github.event.workflow_run.head_branch == 'main' &&
-      github.event.workflow_run.head_repository.full_name == github.repository
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_branch == 'main' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     services:
@@ -29,7 +33,7 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: ${{ github.event.workflow_run.head_sha }}
+          ref: ${{ env.RELEASE_SHA }}
           persist-credentials: false
       - name: Checkout approved modules
         env:
@@ -91,7 +95,7 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: ${{ github.event.workflow_run.head_sha }}
+          ref: ${{ env.RELEASE_SHA }}
           persist-credentials: false
       - name: Checkout approved modules
         env:
@@ -110,7 +114,7 @@ jobs:
         env:
           COMPONENT: ${{ matrix.name }}
           SOURCE_PATH: ${{ matrix.context }}
-          RELEASE_SHA: ${{ github.event.workflow_run.head_sha }}
+          RELEASE_SHA: ${{ env.RELEASE_SHA }}
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
@@ -137,14 +141,14 @@ jobs:
             org.opencontainers.image.source=${{ matrix.source_repository }}
             org.opencontainers.image.revision=${{ steps.source.outputs.revision }}
             io.crcn.component.revision=${{ steps.source.outputs.revision }}
-          tags: ghcr.io/murilloimparavel/crcn-release-${{ matrix.name }}:sha-${{ github.event.workflow_run.head_sha }}
+          tags: ghcr.io/murilloimparavel/crcn-release-${{ matrix.name }}:sha-${{ env.RELEASE_SHA }}-run-${{ github.run_id }}-attempt-${{ github.run_attempt }}
           cache-from: type=gha,scope=release-${{ matrix.name }}
           cache-to: type=gha,scope=release-${{ matrix.name }},mode=max
       - name: Record exact image
         env:
           COMPONENT: ${{ matrix.name }}
           DIGEST: ${{ steps.build.outputs.digest }}
-          RELEASE_SHA: ${{ github.event.workflow_run.head_sha }}
+          RELEASE_SHA: ${{ env.RELEASE_SHA }}
           SOURCE_SHA: ${{ steps.source.outputs.revision }}
           SOURCE_REPOSITORY: ${{ matrix.source_repository }}
         run: |
@@ -165,13 +169,13 @@ jobs:
   qa-on-vps:
     needs: images
     if: needs.images.result == 'success'
-    environment: production
+    environment: staging
     runs-on: ubuntu-latest
     timeout-minutes: 85
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: ${{ github.event.workflow_run.head_sha }}
+          ref: ${{ env.RELEASE_SHA }}
           persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
@@ -181,21 +185,61 @@ jobs:
       - name: Reject obsolete main release
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_SHA: ${{ github.event.workflow_run.head_sha }}
+          RELEASE_SHA: ${{ env.RELEASE_SHA }}
+        run: |
+          set -euo pipefail
+          current="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)"
+          test "$current" = "$RELEASE_SHA"
+      - name: Build selective CRM/frontend staging request
+        env:
+          RELEASE_SHA: ${{ env.RELEASE_SHA }}
+        run: python3 scripts/deploy/selective-artifact-request.py candidate "$RELEASE_SHA" > selective-request.json
+      - name: Run isolated selective staging and rollback
+        id: selective-staging
+        env:
+          DEPLOY_KEY: ${{ secrets.STAGING_DEPLOY_EXECUTOR_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.STAGING_DEPLOY_EXECUTOR_KNOWN_HOSTS }}
+          DEPLOY_HOST: ${{ vars.STAGING_DEPLOY_EXECUTOR_HOST }}
+          DEPLOY_PORT: ${{ vars.STAGING_DEPLOY_EXECUTOR_PORT }}
+          RELEASE_SHA: ${{ env.RELEASE_SHA }}
+        run: |
+          set -euo pipefail
+          test -n "$DEPLOY_KEY" && test -n "$DEPLOY_KNOWN_HOSTS" && test -n "$DEPLOY_HOST"
+          umask 077
+          mkdir -p "$RUNNER_TEMP/evocrm-stage-ssh"
+          trap 'rm -rf "$RUNNER_TEMP/evocrm-stage-ssh"' EXIT
+          printf '%s\n' "$DEPLOY_KEY" > "$RUNNER_TEMP/evocrm-stage-ssh/key"
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$RUNNER_TEMP/evocrm-stage-ssh/known_hosts"
+          ssh -T -p "${DEPLOY_PORT:-22}" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$RUNNER_TEMP/evocrm-stage-ssh/known_hosts" -i "$RUNNER_TEMP/evocrm-stage-ssh/key" "evocrm-stage-deploy@$DEPLOY_HOST" selective-stage < selective-request.json > selective-staging-receipt.json
+          python3 - <<'PY'
+          import hashlib, json, os
+          request = json.load(open('selective-request.json'))
+          receipt = json.load(open('selective-staging-receipt.json'))
+          expected = hashlib.sha256(json.dumps(request, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+          required = ('qa_passed', 'contract_qa_passed', 'rollback_rehearsed', 'stopped')
+          assert receipt.get('release_manifest_sha256') == expected
+          assert all(receipt.get(key) is True for key in required)
+          assert receipt.get('runtime_probe') == 'skipped-selective-targets-exclude-bot-runtime'
+          print('Selective staging, API contract and rollback verified for release ' + os.environ['RELEASE_SHA'])
+          PY
+      - name: Reject obsolete release after staging
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_SHA: ${{ env.RELEASE_SHA }}
         run: |
           set -euo pipefail
           current="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)"
           test "$current" = "$RELEASE_SHA"
       - name: Build request
         env:
-          RELEASE_SHA: ${{ github.event.workflow_run.head_sha }}
+          RELEASE_SHA: ${{ env.RELEASE_SHA }}
         run: python3 scripts/deploy/release-request.py candidate request.json
       - name: Send to restricted host executor
         env:
-          DEPLOY_KEY: ${{ secrets.DEPLOY_EXECUTOR_KEY }}
-          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_EXECUTOR_KNOWN_HOSTS }}
-          DEPLOY_HOST: ${{ vars.DEPLOY_EXECUTOR_HOST }}
-          DEPLOY_PORT: ${{ vars.DEPLOY_EXECUTOR_PORT }}
+          DEPLOY_KEY: ${{ secrets.STAGING_DEPLOY_EXECUTOR_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.STAGING_DEPLOY_EXECUTOR_KNOWN_HOSTS }}
+          DEPLOY_HOST: ${{ vars.STAGING_DEPLOY_EXECUTOR_HOST }}
+          DEPLOY_PORT: ${{ vars.STAGING_DEPLOY_EXECUTOR_PORT }}
         run: |
           set -euo pipefail
           test -n "$DEPLOY_KEY" && test -n "$DEPLOY_KNOWN_HOSTS" && test -n "$DEPLOY_HOST"
@@ -204,12 +248,14 @@ jobs:
           trap 'rm -rf "$RUNNER_TEMP/evocrm-ssh"' EXIT
           printf '%s\n' "$DEPLOY_KEY" > "$RUNNER_TEMP/evocrm-ssh/key"
           printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$RUNNER_TEMP/evocrm-ssh/known_hosts"
-          ssh -T -p "${DEPLOY_PORT:-22}" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$RUNNER_TEMP/evocrm-ssh/known_hosts" -i "$RUNNER_TEMP/evocrm-ssh/key" "evocrm-deploy@$DEPLOY_HOST" rehearse < request.json
+          ssh -T -p "${DEPLOY_PORT:-22}" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$RUNNER_TEMP/evocrm-ssh/known_hosts" -i "$RUNNER_TEMP/evocrm-ssh/key" "evocrm-stage-deploy@$DEPLOY_HOST" rehearse < request.json
 
   promote:
     needs: [images, qa-on-vps]
     if: >-
+      github.event_name == 'workflow_run' &&
       vars.PRODUCTION_DEPLOY_ENABLED == 'true' &&
+      vars.PRODUCTION_SELECTIVE_DEPLOY_ENABLED != 'true' &&
       needs.images.result == 'success' &&
       needs.qa-on-vps.result == 'success'
     environment: production
@@ -218,7 +264,7 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: ${{ github.event.workflow_run.head_sha }}
+          ref: ${{ env.RELEASE_SHA }}
           persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
@@ -228,14 +274,14 @@ jobs:
       - name: Reject obsolete main release
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_SHA: ${{ github.event.workflow_run.head_sha }}
+          RELEASE_SHA: ${{ env.RELEASE_SHA }}
         run: |
           set -euo pipefail
           current="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)"
           test "$current" = "$RELEASE_SHA"
       - name: Build request
         env:
-          RELEASE_SHA: ${{ github.event.workflow_run.head_sha }}
+          RELEASE_SHA: ${{ env.RELEASE_SHA }}
         run: python3 scripts/deploy/release-request.py candidate request.json
       - name: Send to restricted host executor
         env:
@@ -252,3 +298,61 @@ jobs:
           printf '%s\n' "$DEPLOY_KEY" > "$RUNNER_TEMP/evocrm-ssh/key"
           printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$RUNNER_TEMP/evocrm-ssh/known_hosts"
           ssh -T -p "${DEPLOY_PORT:-22}" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$RUNNER_TEMP/evocrm-ssh/known_hosts" -i "$RUNNER_TEMP/evocrm-ssh/key" "evocrm-deploy@$DEPLOY_HOST" < request.json
+
+  promote-selective:
+    needs: [images, qa-on-vps]
+    if: >-
+      github.event_name == 'workflow_run' &&
+      vars.PRODUCTION_SELECTIVE_DEPLOY_ENABLED == 'true' &&
+      vars.PRODUCTION_DEPLOY_ENABLED != 'true' &&
+      needs.images.result == 'success' &&
+      needs.qa-on-vps.result == 'success'
+    environment: production
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ env.RELEASE_SHA }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: candidate-*
+          path: candidate
+          merge-multiple: true
+      - name: Reject obsolete main release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_SHA: ${{ env.RELEASE_SHA }}
+        run: |
+          set -euo pipefail
+          current="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)"
+          test "$current" = "$RELEASE_SHA"
+      - name: Build selective release request
+        env:
+          RELEASE_SHA: ${{ env.RELEASE_SHA }}
+        run: python3 scripts/deploy/selective-artifact-request.py candidate "$RELEASE_SHA" > selective-request.json
+      - name: Promote only CRM, Sidekiq, and frontend
+        env:
+          DEPLOY_KEY: ${{ secrets.DEPLOY_EXECUTOR_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_EXECUTOR_KNOWN_HOSTS }}
+          DEPLOY_HOST: ${{ vars.DEPLOY_EXECUTOR_HOST }}
+          DEPLOY_PORT: ${{ vars.DEPLOY_EXECUTOR_PORT }}
+          RELEASE_SHA: ${{ env.RELEASE_SHA }}
+        run: |
+          set -euo pipefail
+          test -n "$DEPLOY_KEY" && test -n "$DEPLOY_KNOWN_HOSTS" && test -n "$DEPLOY_HOST"
+          umask 077
+          mkdir -p "$RUNNER_TEMP/evocrm-promote-ssh"
+          trap 'rm -rf "$RUNNER_TEMP/evocrm-promote-ssh"' EXIT
+          printf '%s\n' "$DEPLOY_KEY" > "$RUNNER_TEMP/evocrm-promote-ssh/key"
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$RUNNER_TEMP/evocrm-promote-ssh/known_hosts"
+          ssh -T -p "${DEPLOY_PORT:-22}" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$RUNNER_TEMP/evocrm-promote-ssh/known_hosts" -i "$RUNNER_TEMP/evocrm-promote-ssh/key" "evocrm-deploy@$DEPLOY_HOST" selective-promote < selective-request.json > selective-production-result.json
+          python3 - <<'PY'
+          import json, os
+          result = json.load(open('selective-production-result.json'))
+          assert result.get('release_sha') == os.environ['RELEASE_SHA']
+          assert result.get('result') == 'healthy'
+          assert set(result.get('services', [])) == {'evocrm_crm', 'evocrm_crm_sidekiq', 'evocrm_frontend'}
+          print('Selective production release verified: ' + os.environ['RELEASE_SHA'])
+          PY

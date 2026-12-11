@@ -1,0 +1,63 @@
+import importlib.util
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+path = Path(__file__).resolve().parents[2] / 'scripts/deploy/selective-artifact-request.py'
+sys.path.insert(0, str(path.parent))
+spec = importlib.util.spec_from_file_location('selective_artifact_request', path)
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+
+
+class ArtifactRequestTest(unittest.TestCase):
+    def setUp(self):
+        self.release_sha = 'a' * 40
+        self.artifacts = {}
+        for index, component in enumerate(('crm', 'frontend')):
+            self.artifacts[component] = {
+                'component': component,
+                'image': module.REPOSITORIES[component] + '@sha256:' + str(index + 1) * 64,
+                'release_sha': self.release_sha,
+                'source_sha': str(index + 3) * 40,
+                'source_repository': module.SOURCE_REPOSITORIES[component],
+            }
+
+    def write_artifacts(self, directory):
+        for component, artifact in self.artifacts.items():
+            (Path(directory) / (component + '.json')).write_text(json.dumps(artifact))
+
+    def test_builds_exact_manifest_from_both_release_artifacts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.write_artifacts(directory)
+            request = module.build(directory, self.release_sha)
+        self.assertEqual(request['schema_version'], 2)
+        self.assertEqual(request['release_sha'], self.release_sha)
+        self.assertEqual(request['crm']['digest'], self.artifacts['crm']['image'].split('@')[1])
+        self.assertEqual(request['frontend']['digest'], self.artifacts['frontend']['image'].split('@')[1])
+
+    def test_rejects_mixed_release_sha_or_repository(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.artifacts['frontend']['release_sha'] = 'f' * 40
+            self.write_artifacts(directory)
+            with self.assertRaisesRegex(ValueError, 'does not belong'):
+                module.build(directory, self.release_sha)
+        with tempfile.TemporaryDirectory() as directory:
+            self.artifacts['frontend']['release_sha'] = self.release_sha
+            self.artifacts['crm']['source_repository'] = 'https://github.com/untrusted/repo'
+            self.write_artifacts(directory)
+            with self.assertRaisesRegex(ValueError, 'Unexpected component source'):
+                module.build(directory, self.release_sha)
+
+    def test_rejects_mutable_or_wrong_registry_image(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.artifacts['crm']['image'] = 'ghcr.io/untrusted/image:latest'
+            self.write_artifacts(directory)
+            with self.assertRaisesRegex(ValueError, 'Immutable image digest'):
+                module.build(directory, self.release_sha)
+
+
+if __name__ == '__main__':
+    unittest.main()

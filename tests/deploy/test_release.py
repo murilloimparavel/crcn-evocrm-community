@@ -1,7 +1,9 @@
 import copy
 import importlib.util
+import io
 import json
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -38,6 +40,8 @@ class Requests(unittest.TestCase):
             result = request.build(folder, sha)
             executor.validate_request(result)
             self.assertEqual(len(result['images']), 9)
+            self.assertEqual(result['schema_version'], 2)
+            self.assertEqual(set(result['sources']), set(request.MAP))
             self.assertEqual(result['images']['evocrm_crm'], result['images']['evocrm_crm_sidekiq'])
             (folder / 'extra.json').write_text('{}')
             with self.assertRaises(ValueError): request.build(folder, sha)
@@ -63,32 +67,73 @@ class Requests(unittest.TestCase):
                 request.build(folder, sha)
 
     def test_rejects_command_injection_fields(self):
-        data = {'schema_version': 1, 'release_sha': 'a' * 40, 'images': {}, 'command': ['sh']}
+        data = {'schema_version': 2, 'release_sha': 'a' * 40, 'sources': {}, 'images': {}, 'command': ['sh']}
         with self.assertRaises(ValueError): executor.validate_request(data)
 
     def test_activation_is_disabled_before_network_or_commands(self):
+        sha = request.subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=request.ROOT,
+                                     text=True, capture_output=True, check=True).stdout.strip()
         images = {n: 'ghcr.io/murilloimparavel/crcn-release-' + executor.COMPONENTS[n] + '@sha256:' + 'b' * 64 for n in executor.REQUIRED}
-        data = {'schema_version': 1, 'release_sha': 'a' * 40, 'images': images}
+        sources = {name: request.pinned_source_sha(name, sha) for name in request.MAP}
+        data = {'schema_version': 2, 'release_sha': sha, 'sources': sources, 'images': images}
         with self.assertRaisesRegex(ValueError, 'not approved'):
             executor.execute(data, {'enabled': False}, Path('/tmp/not-created'))
 
     def test_rejects_mutable_tags(self):
+        sha = request.subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=request.ROOT,
+                                     text=True, capture_output=True, check=True).stdout.strip()
         images = {n: 'ghcr.io/murilloimparavel/test:latest' for n in executor.REQUIRED}
+        sources = {name: request.pinned_source_sha(name, sha) for name in request.MAP}
         with self.assertRaises(ValueError):
-            executor.validate_request({'schema_version': 1, 'release_sha': 'a' * 40, 'images': images})
+            executor.validate_request({'schema_version': 2, 'release_sha': sha, 'sources': sources, 'images': images})
 
     def test_production_rejects_staging_local_image_ids(self):
+        sha = request.subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=request.ROOT,
+                                     text=True, capture_output=True, check=True).stdout.strip()
         images = {n: 'sha256:' + 'b' * 64 for n in executor.REQUIRED}
+        sources = {name: request.pinned_source_sha(name, sha) for name in request.MAP}
         with self.assertRaises(ValueError):
-            executor.validate_request({'schema_version': 1, 'release_sha': 'a' * 40, 'images': images})
+            executor.validate_request({'schema_version': 2, 'release_sha': sha, 'sources': sources, 'images': images})
 
     def test_rejects_correct_digest_from_unrelated_owner_package(self):
+        sha = request.subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=request.ROOT,
+                                     text=True, capture_output=True, check=True).stdout.strip()
         images = {n: 'ghcr.io/murilloimparavel/unrelated@sha256:' + 'b' * 64 for n in executor.REQUIRED}
+        sources = {name: request.pinned_source_sha(name, sha) for name in request.MAP}
         with self.assertRaises(ValueError):
-            executor.validate_request({'schema_version': 1, 'release_sha': 'a' * 40, 'images': images})
+            executor.validate_request({'schema_version': 2, 'release_sha': sha, 'sources': sources, 'images': images})
 
 
 class CandidateRehearsal(unittest.TestCase):
+    def test_full_rehearsal_writes_only_to_staging_and_uses_stage_lock(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / 'executor'
+            staging = Path(directory) / 'staging'
+            root.mkdir(); staging.mkdir()
+            sha = 'a' * 40
+            images = {service: 'ghcr.io/murilloimparavel/crcn-release-' +
+                      executor.COMPONENTS[service] + '@sha256:' + 'b' * 64
+                      for service in executor.REQUIRED}
+            request_data = {'schema_version': 2, 'release_sha': sha,
+                            'sources': {name: ('a' * 40 if name == 'gateway' else 'c' * 40)
+                                        for name in request.MAP}, 'images': images}
+            called = {}
+            with patch.object(executor, 'ROOT', root), patch.object(executor, 'STAGING', staging), \
+                    patch.object(executor.os, 'geteuid', return_value=0), \
+                    patch.object(executor, 'read_private', return_value={'source_repository': '/source'}) as read_config, \
+                    patch.object(executor, 'require_current_main'), \
+                    patch.object(executor, 'verify_candidate', side_effect=lambda data, folder, log: called.update(folder=folder)), \
+                    patch.object(sys, 'argv', ['release-executor.py', '--rehearse']), \
+                    patch.object(sys, 'stdin', io.StringIO(json.dumps(request_data))):
+                executor.main()
+            read_config.assert_called_once_with(staging / 'rehearsal-config.private.json')
+            self.assertEqual(called['folder'], staging)
+            self.assertTrue((staging / 'rehearsal.lock').exists())
+            self.assertTrue((staging / 'candidate-request.json').exists())
+            self.assertTrue((staging / 'rehearsal.private.log').exists())
+            self.assertFalse((root / 'deployment.lock').exists())
+            self.assertFalse((root / 'candidate-request.json').exists())
+
     def test_successful_qa_cannot_hide_unverified_application_rollback(self):
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)
@@ -97,8 +142,11 @@ class CandidateRehearsal(unittest.TestCase):
             (folder / 'coolify-application-rollback-result.json').write_text(json.dumps({
                 'forced_failure_triggered': True, 'rollback_verified': False,
                 'datastores_preserved': True, 'stopped': True}))
-            data = {'release_sha': 'a' * 40, 'images': {'test': 'image'}}
+            data = {'release_sha': 'a' * 40, 'sources': {'auth': 'a' * 40}, 'images': {'evocrm_auth': 'image'}}
             with patch.object(executor, 'STAGING', folder), patch.object(executor.subprocess, 'run'), patch.object(
-                    executor.subprocess, 'check_output', return_value='a' * 40):
+                    executor.subprocess, 'check_output', side_effect=[json.dumps({
+                        'org.opencontainers.image.revision': 'a' * 40,
+                        'org.opencontainers.image.source': request.SOURCE_REPOSITORIES['auth'],
+                        'io.crcn.component.revision': 'a' * 40}), 'a' * 40]):
                 with self.assertRaisesRegex(ValueError, 'Selective application rollback'):
                     executor.verify_candidate(data, folder, None)

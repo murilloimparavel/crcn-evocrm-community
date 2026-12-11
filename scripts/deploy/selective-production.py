@@ -1,0 +1,247 @@
+#!/usr/bin/env python3
+"""Fail-closed selective promotion for CRM, its worker, and frontend."""
+import fcntl
+import datetime as dt
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+import time
+
+HERE = Path(__file__).resolve().parent
+ROOT = Path('/data/evocrm-deploy-executor')
+STAGING = Path('/data/evocrm-staging')
+TARGETS = frozenset(('evocrm_crm', 'evocrm_crm_sidekiq', 'evocrm_frontend'))
+SERVICE_RESOURCE = 'tzbydmxtjuilf4xq2gow9gcs'
+
+
+def load_module(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+adapter = load_module('coolify_service', HERE / 'coolify-service.py')
+selective = load_module('selective_request', HERE / 'selective-request.py')
+executor = load_module('release_executor', HERE / 'release-executor.py')
+
+
+def read_private_json(path):
+    path = Path(path)
+    details = path.lstat()
+    if not stat.S_ISREG(details.st_mode) or details.st_uid != 0 or stat.S_IMODE(details.st_mode) & 0o077:
+        raise ValueError('Evidence file must be a root-owned private regular file')
+    return json.loads(path.read_text())
+
+
+def canonical_hash(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
+def image_id(reference):
+    return subprocess.check_output(['docker', 'image', 'inspect', '--format', '{{.Id}}', reference],
+                                   text=True, timeout=30).strip()
+
+
+def image_metadata(reference):
+    raw = subprocess.check_output(['docker', 'image', 'inspect', reference, '--format', '{{json .Config.Labels}}'],
+                                  text=True, timeout=30)
+    return json.loads(raw)
+
+
+def verify_staging(request, receipt, candidate, candidate_path, inspect_image=image_id,
+                   inspect_metadata=image_metadata, now=None):
+    selective.validate(request)
+    manifest_hash = canonical_hash(request)
+    if receipt.get('release_manifest_sha256') != manifest_hash:
+        raise ValueError('Staging receipt belongs to another release manifest')
+    if not all(receipt.get(key) is True for key in ('qa_passed', 'contract_qa_passed', 'rollback_rehearsed', 'stopped')):
+        raise ValueError('Staging QA or rollback evidence is incomplete')
+    if receipt.get('runtime_probe') != 'skipped-selective-targets-exclude-bot-runtime':
+        raise ValueError('Unexpected selective runtime-probe scope')
+    if receipt.get('candidate_manifest_sha256') != hashlib.sha256(Path(candidate_path).read_bytes()).hexdigest():
+        raise ValueError('Candidate image map differs from the staging receipt')
+    if candidate.get('release_manifest_sha256') != manifest_hash or set(candidate.get('images', {})) != selective.SERVICES:
+        raise ValueError('Staging candidate is not bound to the exact release')
+    refs = selective.immutable_references(request)
+    for name, reference in refs.items():
+        target = 'evocrm_crm' if name == 'crm' else 'evocrm_frontend'
+        expected = inspect_image(reference)
+        if candidate['images'].get(target) != expected:
+            raise ValueError('Staged image identity does not match the immutable release digest')
+        labels = inspect_metadata(reference)
+        if (labels.get('org.opencontainers.image.source') != selective.SOURCE_REPOSITORIES[name] or
+                labels.get('org.opencontainers.image.revision') != request[name]['source_sha'] or
+                labels.get('io.crcn.component.revision') != request[name]['source_sha']):
+            raise ValueError('Staged image provenance does not match the fixed source revision')
+        if name == 'crm' and candidate['images'].get('evocrm_crm_sidekiq') != expected:
+            raise ValueError('CRM web and worker staged images differ')
+    started = float(receipt.get('started_at', 0))
+    finished = float(receipt.get('finished_at', 0))
+    now = time.time() if now is None else now
+    if started <= 0 or finished < started or now - finished > 86400 or finished > now + 60:
+        raise ValueError('Staging receipt is stale or has invalid timestamps')
+    return manifest_hash
+
+
+def verify_backup(request, backup, now=None):
+    if not isinstance(backup, dict) or backup.get('release_sha') != request['crm']['source_sha']:
+        raise ValueError('Backup belongs to a different CRM source revision')
+    if not all(backup.get(key) is True for key in
+               ('roundtrip_verified', 'database_restore_verified', 'offsite_verified')):
+        raise ValueError('Backup, restore or offsite evidence is incomplete')
+    verified_at = dt.datetime.fromisoformat(backup['verified_at'])
+    now = now or dt.datetime.now(dt.timezone.utc)
+    age = (now - verified_at).total_seconds()
+    if age < 0 or age > 86400:
+        raise ValueError('Backup verification is stale')
+    recovered = Path(backup['recovered_path'])
+    if recovered.is_symlink() or not recovered.is_file():
+        raise ValueError('Verified restored backup artifact is missing or unsafe')
+    if backup.get('offsite_verified') is not True:
+        raise ValueError('Offsite backup verification is required')
+
+
+def require_current_main(config, request):
+    repository = Path(config['source_repository'])
+    origin = subprocess.check_output(['git', '-C', str(repository), 'remote', 'get-url', 'origin'], text=True).strip()
+    if origin != 'git@github.com:murilloimparavel/crcn-evocrm-community.git':
+        raise ValueError('Unexpected source repository')
+    subprocess.run(['git', '-C', str(repository), 'fetch', '--quiet', 'origin', 'main'],
+                   check=True, timeout=90)
+    main = subprocess.check_output(['git', '-C', str(repository), 'rev-parse', 'origin/main'], text=True).strip()
+    if main != request['release_sha']:
+        raise ValueError('Obsolete or non-main release')
+
+
+def verify_baseline(document):
+    if not isinstance(document, dict) or not isinstance(document.get('services'), dict):
+        raise ValueError('Invalid production Compose')
+    services = document['services']
+    if not adapter.REQUIRED.issubset(services) or not {'postgres', 'redis'}.issubset(services):
+        raise ValueError('Production Compose service set is incomplete')
+    for name in TARGETS:
+        service = services[name]
+        if not adapter.IMAGE.fullmatch(service.get('image', '')) or not service.get('healthcheck'):
+            raise ValueError('Selective rollback baseline requires immutable image and healthcheck: ' + name)
+
+
+def run_hook(config, name, log, *arguments):
+    command = config.get(name)
+    if not isinstance(command, list) or not command or not all(isinstance(value, str) for value in command):
+        raise ValueError('Missing reviewed host hook: ' + name)
+    executable = Path(command[0])
+    details = executable.stat()
+    if not executable.is_absolute() or details.st_uid != 0 or details.st_mode & 0o022:
+        raise ValueError('Hook executable must be absolute, root-owned and not writable by others')
+    subprocess.run(command + list(arguments), check=True, stdout=log, stderr=subprocess.STDOUT, timeout=600)
+
+
+def write_state(path, release_sha, phase):
+    temporary = path.with_suffix('.partial')
+    with temporary.open('w') as stream:
+        json.dump({'release_sha': release_sha, 'phase': phase, 'at': time.time()}, stream)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.chmod(temporary, 0o600)
+    os.replace(temporary, path)
+
+
+def execute(request, config, inspect_image=image_id):
+    selective.validate(request)
+    if config.get('enabled') is not True or config.get('baseline_approved') is not True or config.get('selective_enabled') is not True:
+        raise ValueError('Selective production activation and baseline are not approved')
+    require_current_main(config, request)
+    backup = read_private_json(ROOT / 'backup-receipt.private.json')
+    staging_receipt = read_private_json(STAGING / 'selective-receipts' / (canonical_hash(request) + '.json'))
+    candidate_path = STAGING / 'selective-candidate.json'
+    candidate = read_private_json(candidate_path)
+    verify_backup(request, backup)
+    verify_staging(request, staging_receipt, candidate, candidate_path, inspect_image=inspect_image)
+    state_path = ROOT / 'selective-deployment-state.json'
+    if state_path.exists() and read_private_json(state_path).get('phase') not in ('healthy', 'idle'):
+        raise ValueError('Previous selective deployment requires reconciliation')
+    token_path = Path(config['coolify_token_file'])
+    token_stat = token_path.stat()
+    if token_stat.st_uid != 0 or stat.S_IMODE(token_stat.st_mode) & 0o077 or token_path.is_symlink():
+        raise ValueError('Coolify credentials must remain private on the host')
+    client = adapter.Coolify(config['coolify_url'], token_path.read_text().strip(),
+                             enabled=True, resource=SERVICE_RESOURCE, application_only=True)
+    raw = client.current()
+    previous = __import__('yaml').safe_load(raw)
+    verify_baseline(previous)
+    candidate_raw = selective.selective_compose(raw, request)
+    images = {
+        'evocrm_crm': selective.immutable_references(request)['crm'],
+        'evocrm_crm_sidekiq': selective.immutable_references(request)['crm'],
+        'evocrm_frontend': selective.immutable_references(request)['frontend'],
+    }
+    release = {'resource': SERVICE_RESOURCE, 'targets': TARGETS, 'images': images,
+               'expected_compose_sha256': adapter.compose_hash(raw),
+               'previous_compose': raw, 'candidate_compose': candidate_raw}
+    state_dir = ROOT.resolve()
+    preflight_compose = ROOT / 'selective-candidate-compose.private.yml'
+    lock_path = ROOT / 'deployment.lock'
+    with lock_path.open('a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError('Another deployment owns the resource lock') from None
+        preflight_compose.write_text(candidate_raw)
+        os.chmod(preflight_compose, 0o600)
+        with (ROOT / 'selective-production.private.log').open('a') as log:
+            main_verification = lambda: require_current_main(config, request)
+            drain_attempted = False
+            try:
+                write_state(state_path, request['release_sha'], 'staging-evidence-verified')
+                main_verification()
+                run_hook(config, 'selective_preflight_command', log, str(preflight_compose))
+                verify_backup(request, read_private_json(ROOT / 'backup-receipt.private.json'))
+                write_state(state_path, request['release_sha'], 'draining')
+                drain_attempted = True
+                run_hook(config, 'selective_drain_command', log)
+                main_verification()
+                write_state(state_path, request['release_sha'], 'promoting')
+                def smoke():
+                    run_hook(config, 'smoke_command', log, request['release_sha'])
+                adapter._promote(client, release, adapter.DockerHealth(resource=SERVICE_RESOURCE), smoke, state_dir)
+                write_state(state_path, request['release_sha'], 'healthy')
+            except adapter.ReconciliationRequired:
+                drain_attempted = False
+                write_state(state_path, request['release_sha'], 'reconciliation-required')
+                raise
+            finally:
+                if drain_attempted:
+                    try:
+                        run_hook(config, 'selective_resume_command', log)
+                    except Exception:
+                        write_state(state_path, request['release_sha'], 'reconciliation-required')
+                        raise
+
+
+def main():
+    os.umask(0o077)
+    if os.geteuid() != 0:
+        raise SystemExit('Selective production executor must run as root on the host')
+    raw = sys.stdin.read(4097)
+    if len(raw) > 4096:
+        raise ValueError('Release manifest too large')
+    request = selective.parse(raw)
+    config = executor.read_private(ROOT / 'config.json')
+    execute(request, config)
+    print(json.dumps({'release_sha': request['release_sha'], 'result': 'healthy',
+                      'services': sorted(TARGETS)}, sort_keys=True))
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except Exception as error:
+        print(json.dumps({'result': 'failed', 'error_class': type(error).__name__}), file=sys.stderr)
+        raise SystemExit(1)
