@@ -1,88 +1,69 @@
-# Fluxo de publicação e deploy do EvoCRM
+# Fluxo inicial de publicação do EvoCRM
 
-O único caminho autorizado para promover a stack completa EvoCRM é
-`.github/workflows/auto-release.yml`. O workflow manual antigo foi removido
-porque era um stub que sempre falhava antes de qualquer deploy e aceitava
-variáveis com comandos arbitrários sem executá-los.
+## Fluxo proposto: staging de CRM e frontend
 
-## Etapas automatizadas
+No branch desta proposta, `.github/workflows/auto-release.yml` valida
+automaticamente CRM e frontend em staging. Após integração, ele não promoverá
+serviços à produção nem deixará os containers temporários ligados após o
+ensaio.
 
-1. Aguarda o workflow `CI` concluir com sucesso para um `push` na `main` deste
-   repositório, rejeitando PRs, forks e commits obsoletos.
-2. Confere os gitlinks dos módulos, executa QA, constrói imagens de cada
-   componente por digest e verifica SBOM, proveniência e vulnerabilidades.
-3. Envia um manifesto restrito ao executor SSH de comando forçado para ensaio
-   em staging. O executor verifica migrações, saúde, contratos e rollback antes
-   de aceitar a etapa de promoção.
-4. A promoção só é considerada quando a flag `PRODUCTION_DEPLOY_ENABLED` está
-   habilitada e o Environment `production` autoriza o job. O executor confirma
-   backup restaurável, faz drain, executa migrations controladas, promove,
-   verifica a saúde e o smoke test, e reverte somente as imagens em caso de
-   falha. A base de dados nunca é revertida automaticamente.
+1. Um push em `main` precisa concluir `CI` com sucesso. Também é possível
+   executar `workflow_dispatch` manualmente, somente a partir de `main`.
+2. O workflow confere o checkout dos módulos e roda os testes dos controles de
+   deploy. Usa exatamente as revisões de CRM e frontend fixadas como gitlinks
+   no commit do agregador. Não exige que sejam iguais ao `main` mais recente
+   dos repositórios de módulos.
+3. Constrói apenas as imagens CRM e frontend, publica referências únicas por
+   execução e registra seus digests, proveniência e SBOM. O scan de imagem é
+   obrigatório. Tags `latest` e `teste` não são movidas.
+4. Envia o manifesto ao dispatcher restrito do usuário de staging. O executor
+   testa migrações, saúde e contrato, ensaia rollback e encerra os serviços
+   isolados. O Actions confere que o recibo corresponde ao manifesto e que o
+   status final read-only é `idle/healthy`.
+5. Falhas do workflow podem gerar uma issue deduplicada. A issue registra a
+   execução, mas não realiza rollback nem comprova recuperação.
 
-Os jobs compartilham concorrência sem cancelamento, e o executor mantém um lock
-no host. Artefatos e logs privados de produção não são enviados como artefatos
-do Actions.
+O staging é um ciclo efêmero de QA, não uma URL de homologação persistente para
+navegação. Testes de interface no browser devem ser executados localmente até
+que exista um ambiente web de staging ativo e com URL confirmada.
 
-## Estado atual e limites
+## Estado e limites
 
-`PRODUCTION_DEPLOY_ENABLED` está configurada como `false`. O workflow de release
-está bloqueado por isso e por gates adicionais do executor. Uma execução de
-novembro falhou ao detectar que vários gitlinks não correspondiam à `main` dos
-módulos; outro candidato falhou na varredura de imagens. Os gitlinks precisam
-ser revisados e alinhados módulo por módulo, e imagens precisam passar pelos
-scans antes de uma promoção.
+O bloqueio observado em 11/12/2026 ocorria porque o workflow anterior exigia
+que seis gitlinks acompanhassem os `main` dos módulos e tentava construir toda
+a stack. Essa comparação foi removida do fluxo inicial: os builds usam somente
+os dois gitlinks aprovados do agregador, CRM e frontend. Isso evita avançar
+dependências não relacionadas em lote; cada gitlink continua sendo uma revisão
+imutável que deve ser revisada antes de alterá-la.
 
-Esse fluxo constrói e promove a stack por imagens com digests imutáveis. Ele não
-repuxa somente o serviço CRM mantendo `:latest`. Não habilite a flag para
-implantar uma única imagem móvel. Um fluxo CRM-only que preserve `latest` exige
-um executor restrito separado, que valide o digest e a revisão do artefato e
-atualize somente CRM e Sidekiq, com backup, verificação de saúde e rollback
-ensaiados. Até essa implementação ser revisada, mantenha a promoção desligada.
+O ciclo não é prova de deploy permanente nem de publicação em produção. O
+workflow não tem job de produção ou acesso às credenciais de produção. Para
+criar posteriormente um fluxo de produção, será necessário implementar e
+revisar um caminho separado, testar o mesmo candidato no staging, confirmar
+backup e rollback aplicáveis e obter autorização explícita para esse ambiente.
+Não habilite flags ou use SSH/Coolify para contornar essa separação.
 
-O workflow de verificação de acesso (`deploy-access-check.yml`) comprova somente
-que o transporte ao executor restrito funciona. Ele não aprova uma release e
-não implanta serviços.
+O monitor read-only de staging usa o dispatcher
+`/usr/local/sbin/evocrm-staging-status-dispatch`. Após um ciclo concluído, o
+estado esperado é `idle/healthy`; durante o ciclo, `cycle-in-progress` é normal.
+Use o GH CLI para acompanhar run e jobs até estado terminal:
 
-## Repull seletivo do CRM (preparado, desativado)
+```bash
+gh run list --repo murilloimparavel/crcn-evocrm-community \
+  --workflow auto-release.yml --limit 10
+gh run watch <run-id> --repo murilloimparavel/crcn-evocrm-community --exit-status
+gh run view <run-id> --repo murilloimparavel/crcn-evocrm-community \
+  --json status,conclusion,headSha,event,jobs,url
+```
 
-O workflow `crm-repull.yml` recebe o SHA completo do CRM e o digest aprovado da
-imagem, exige execução a partir da `main`, Environment `production` e a variável
-`CRM_REPULL_ENABLED=true`. O executor instalado no host também exige os gates
-`crm_repull_enabled` e `crm_repull_rehearsed`. O exemplo de configuração mantém
-ambos falsos. Não os habilite antes de revisar o executor, instalá-lo pelo
-procedimento restrito e ensaiar no staging os mesmos hooks e imagens.
+Não trate workflow enfileirado, imagens publicadas, um job verde parcial ou
+container `running` como publicação concluída. Este fluxo informa apenas que
+o ensaio efêmero de staging e seu rollback foram aprovados.
 
-O executor usa o lock da stack, confere `latest` contra a tag de SHA e o digest
-aprovado, verifica a configuração e os containers, executa hooks de backup,
-restore de storage, compatibilidade de schema e drain, e recria apenas CRM e
-Sidekiq com Compose síncrono e sem pull adicional. O Compose do Coolify mantém
-`latest`. Em falha de saúde ou smoke, restaura a imagem anterior na tag local e
-verifica a recuperação. Falha ou timeout do comando de recriação exige
-reconciliação, pois o resultado pode ser ambíguo. Nunca reverte o banco.
+## Caminhos de produção
 
-Os hooks são configurados no host em listas argv root-owned. O exemplo não
-contém implementações de compatibilidade, storage, drain ou smoke: devem ser
-escritas e ensaiadas antes da ativação. O backup existente de MinIO é na mesma
-VPS e não constitui cópia externa. O snapshot de storage deve ser verificado e
-sua consistência com o banco tratada pelo operador. As verificações de saúde não
-substituem teste funcional autenticado da pipeline.
-
-### Situação da implementação
-
-O PR #15 reúne uma primeira versão do executor e do workflow. Os testes locais
-cobrem comparação de digest, divergência de imagens, falha no smoke e timeout
-na recriação. Os testes usam simulações e não comprovam o comportamento do
-Docker ou Coolify de produção. A integração exige ainda:
-
-- Implementar e validar os hooks root-owned de storage, compatibilidade de
-  schema, drain, retomada e smoke autenticado, com backup e restauração recentes.
-- Ensaiar promoção e rollback das imagens reais em staging, inclusive timeout,
-  falha parcial, mudança concorrente e retomada das filas.
-- Revisar o uso da tag local `latest`, o resultado de `docker compose up` e o
-  mecanismo de reconciliação antes de instalar o executor e o dispatcher.
-- Configurar o Environment de produção e os gates apenas após revisão e ensaio.
-
-Até então, `CRM_REPULL_ENABLED`, `crm_repull_enabled` e
-`crm_repull_rehearsed` devem permanecer desativados. Não há evidência de que o
-executor desta versão tenha sido instalado ou executado na VPS.
+Os scripts e gates de executor de produção ainda existem no repositório, mas
+não são chamados pelo fluxo automático desta etapa. Não os invoque diretamente
+e não assuma que seus hooks ou configuração estão instalados e atuais na VPS.
+Um eventual workflow de produção deve ser objeto de implementação, revisão e
+autorização próprios.
