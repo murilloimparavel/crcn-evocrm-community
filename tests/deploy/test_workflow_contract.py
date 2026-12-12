@@ -1,4 +1,4 @@
-"""Keep production deployment behind the reviewed release workflow."""
+"""Keep the initial automatic release limited to isolated staging QA."""
 from pathlib import Path
 import unittest
 
@@ -14,18 +14,13 @@ def load_workflow(name):
 
 
 class ProductionWorkflowContract(unittest.TestCase):
-    def test_only_the_release_workflow_can_promote_production(self):
-        self.assertFalse((ROOT / '.github/workflows/deploy-production.yml').exists())
-        self.assertTrue((ROOT / '.github/workflows/auto-release.yml').is_file())
-
-    def test_release_starts_only_after_successful_main_ci_push(self):
+    def test_auto_release_is_staging_only_and_starts_after_main_ci(self):
         workflow = load_workflow('auto-release.yml')
         events = workflow.get('on', workflow.get(True))
         self.assertEqual(events['workflow_run']['workflows'], ['CI'])
         self.assertEqual(events['workflow_run']['types'], ['completed'])
         self.assertEqual(events['workflow_run']['branches'], ['main'])
-
-        gate = workflow['jobs']['runtime-qa']['if']
+        gate = workflow['jobs']['validate']['if']
         for condition in (
             "github.event.workflow_run.conclusion == 'success'",
             "github.event.workflow_run.event == 'push'",
@@ -33,28 +28,30 @@ class ProductionWorkflowContract(unittest.TestCase):
             'github.event.workflow_run.head_repository.full_name == github.repository',
         ):
             self.assertIn(condition, gate)
-
-    def test_promotion_requires_build_qa_production_flag_and_environment(self):
-        workflow = load_workflow('auto-release.yml')
-        jobs = workflow['jobs']
-        promote = jobs['promote']
-        self.assertEqual(set(promote['needs']), {'images', 'qa-on-vps'})
-        self.assertEqual(promote['environment'], 'production')
-        self.assertIn("vars.PRODUCTION_DEPLOY_ENABLED == 'true'", promote['if'])
-        self.assertIn("github.event_name == 'workflow_run'", promote['if'])
-        self.assertIn("needs.images.result == 'success'", promote['if'])
-        self.assertIn("needs.qa-on-vps.result == 'success'", promote['if'])
-        self.assertEqual(workflow['concurrency']['group'], 'evocrm-main-release')
+        self.assertEqual(workflow['concurrency']['group'], 'evocrm-staging-release')
         self.assertIs(workflow['concurrency']['cancel-in-progress'], False)
+        self.assertEqual(set(workflow['jobs']), {'validate', 'images', 'qa-on-vps'})
+        self.assertNotIn('production', (ROOT / '.github/workflows/auto-release.yml').read_text())
 
-    def test_executor_transport_uses_only_fixed_forced_commands(self):
+    def test_only_crm_and_frontend_are_built_from_pinned_gitlinks(self):
         workflow = load_workflow('auto-release.yml')
-        promote_steps = workflow['jobs']['promote']['steps']
-        promote_transport = next(step for step in promote_steps if step.get('name') == 'Send to restricted host executor')
-        self.assertIn('"evocrm-deploy@$DEPLOY_HOST" < request.json', promote_transport['run'])
-        self.assertNotIn('DEPLOY_COMMAND', promote_transport['run'])
+        modules = {item['name']: item for item in workflow['jobs']['images']['strategy']['matrix']['include']}
+        self.assertEqual(set(modules), {'crm', 'frontend'})
+        verify = next(step for step in workflow['jobs']['images']['steps']
+                      if step.get('name') == 'Verify pinned component revision')
+        self.assertIn('git rev-parse "$RELEASE_SHA:$SOURCE_PATH"', verify['run'])
+        self.assertNotIn('refs/heads/main', verify['run'])
+        image_checkout = next(step for step in workflow['jobs']['images']['steps']
+                              if step.get('name') == 'Checkout pinned modules')
+        self.assertEqual(
+            image_checkout['env']['SUBMODULES_TO_CHECKOUT'],
+            '["evo-ai-crm-community","sofia-central-frontend"]')
+        validate_checkout = next(step for step in workflow['jobs']['validate']['steps']
+                                  if step.get('name') == 'Checkout pinned modules')
+        self.assertEqual(validate_checkout['env']['SUBMODULES_TO_CHECKOUT'],
+                         image_checkout['env']['SUBMODULES_TO_CHECKOUT'])
 
-    def test_release_images_are_immutable_and_cannot_move_latest(self):
+    def test_images_are_immutable_and_tag_namespace_is_separate(self):
         text = (ROOT / '.github/workflows/auto-release.yml').read_text()
         self.assertIn('provenance: mode=max', text)
         self.assertIn('sbom: true', text)
@@ -62,50 +59,31 @@ class ProductionWorkflowContract(unittest.TestCase):
         self.assertNotIn('crcn-release-${{ matrix.name }}:latest', text)
         self.assertNotIn(':teste', text)
 
-    def test_manual_run_is_staging_only_and_limited_to_main(self):
+    def test_manual_run_is_also_limited_to_main_and_stage_only(self):
         workflow = load_workflow('auto-release.yml')
         events = workflow.get('on', workflow.get(True))
         self.assertIn('workflow_dispatch', events)
-        gate = workflow['jobs']['runtime-qa']['if']
+        gate = workflow['jobs']['validate']['if']
         self.assertIn("github.event_name == 'workflow_dispatch'", gate)
         self.assertIn("github.ref == 'refs/heads/main'", gate)
-        self.assertIn("github.event_name == 'workflow_run'", workflow['jobs']['promote']['if'])
-        self.assertIn("github.event_name == 'workflow_run'", workflow['jobs']['promote-selective']['if'])
 
-    def test_selective_candidate_staging_precedes_full_release_rehearsal(self):
+    def test_staging_cycle_runs_and_confirms_rollback_cleanup(self):
         workflow = load_workflow('auto-release.yml')
         qa_job = workflow['jobs']['qa-on-vps']
         self.assertEqual(qa_job['environment'], 'staging')
         steps = qa_job['steps']
         names = [step.get('name') for step in steps]
-        build_index = names.index('Build selective CRM/frontend staging request')
-        staging_index = names.index('Run isolated selective staging and rollback')
-        rehearsal_index = names.index('Send to restricted host executor')
+        build_index = names.index('Build CRM/frontend staging request')
+        staging_index = names.index('Run isolated staging QA and rollback')
+        status_index = names.index('Confirm staging resources were cleaned up')
         self.assertLess(build_index, staging_index)
-        self.assertLess(staging_index, rehearsal_index)
+        self.assertLess(staging_index, status_index)
         self.assertIn('selective-stage < selective-request.json', steps[staging_index]['run'])
         self.assertIn('release_manifest_sha256', steps[staging_index]['run'])
         self.assertIn('rollback_rehearsed', steps[staging_index]['run'])
+        self.assertIn('STAGING_MONITOR_EXECUTOR_KEY', steps[status_index]['env']['DEPLOY_KEY'])
+        self.assertIn('state\") == \"idle', steps[status_index]['run'])
         self.assertIn('RELEASE_SHA', steps[staging_index]['env'])
-        for step in (steps[staging_index], steps[rehearsal_index]):
-            self.assertIn('STAGING_DEPLOY_EXECUTOR_KEY', step['env']['DEPLOY_KEY'])
-            self.assertNotIn('secrets.DEPLOY_EXECUTOR_KEY', str(step['env']))
-            self.assertIn('evocrm-stage-deploy@$DEPLOY_HOST', step['run'])
-
-    def test_selective_promotion_is_separately_gated_and_exclusive(self):
-        workflow = load_workflow('auto-release.yml')
-        jobs = workflow['jobs']
-        selective = jobs['promote-selective']
-        self.assertEqual(set(selective['needs']), {'images', 'qa-on-vps'})
-        self.assertEqual(selective['environment'], 'production')
-        self.assertIn("vars.PRODUCTION_SELECTIVE_DEPLOY_ENABLED == 'true'", selective['if'])
-        self.assertIn("vars.PRODUCTION_DEPLOY_ENABLED != 'true'", selective['if'])
-        full = jobs['promote']
-        self.assertIn("vars.PRODUCTION_SELECTIVE_DEPLOY_ENABLED != 'true'", full['if'])
-        command = next(step for step in selective['steps'] if step.get('name') == 'Promote only CRM, Sidekiq, and frontend')
-        self.assertIn('selective-promote < selective-request.json', command['run'])
-        self.assertIn("result.get('result') == 'healthy'", command['run'])
-        self.assertIn("'evocrm_crm_sidekiq'", command['run'])
 
     def test_forced_ssh_entrypoint_accepts_only_selective_operations(self):
         entrypoint = (ROOT / 'scripts/deploy/ssh-entrypoint.sh').read_text()

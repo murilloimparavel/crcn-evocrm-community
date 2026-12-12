@@ -1,6 +1,22 @@
 # Checklist: deploy seletivo e monitoramento EvoCRM
 
-Atualizado em 11/12/2026. Objetivo: publicar CRM, Sidekiq e frontend a partir de versões comprovadas, com backup, staging, rollback e alertas. Uma caixa marcada significa somente a evidência descrita, não aprovação geral de produção. Revalidar estados sujeitos a mudança antes de usá-los.
+Histórico do plano amplo iniciado em 11/12/2026. Em 12/12/2026, o escopo inicial foi simplificado: automatizar build e ensaio efêmero de CRM + frontend somente no staging. Este checklist mais amplo ainda contém etapas futuras e evidências históricas; caixas antigas não significam que o novo workflow já passou no GitHub.
+
+## Fluxo inicial simplificado (12/12/2026)
+
+- [x] Configurar no branch o gatilho após CI verde de push em `main`; dispatch manual limitado a `main`.
+- [x] Configurar no branch build somente de CRM e frontend pelos gitlinks imutáveis, sem exigir alinhamento em lote com `main` dos módulos.
+- [x] Configurar no branch tags únicas e digests; não mover `teste` ou `latest`.
+- [x] Configurar no branch ciclo de QA e rollback apenas no staging, conferindo recibo do manifesto e estado final `idle/healthy`.
+- [x] Remover do workflow inicial jobs e credenciais de produção.
+- [ ] Esses ajustes ainda precisam passar PR/CI e ser integrados antes de ativarem o gatilho.
+- [ ] Revisar gitlinks de CRM e frontend para confirmar que contêm a funcionalidade de contato duplicado. Os SHAs atuais precedem as alterações merged nos repositórios dos módulos; o primeiro ensaio do fluxo não valida essa funcionalidade.
+- [ ] Passar CI do PR que contém a simplificação.
+- [ ] Fazer merge do workflow aprovado e observar a execução automática disparada pelo CI da `main`.
+- [ ] Confirmar recibo real no VPS, CRM/frontend testados, rollback e limpeza do staging.
+- [ ] Se for necessário navegar pelo frontend no browser, provisionar uma URL de staging persistente separada. O ensaio atual encerra containers e não fornece essa URL.
+
+Produção fica fora do fluxo inicial. A criação de um caminho de produção será uma etapa posterior, com implementação, revisão e autorização próprias.
 
 ## 1. Estado e decisões
 
@@ -54,7 +70,7 @@ Atualizado em 11/12/2026. Objetivo: publicar CRM, Sidekiq e frontend a partir de
 - [x] Em 11/12, ensaio manual seletivo no staging validou troca dos três serviços, preservação dos datastores e retorno saudável à base. Isso não testa o executor futuro.
 - [x] Integrar ao executor o ciclo de staging isolado, com rede, volumes e dados sintéticos próprios; vincular recibos ao manifesto e à execução, evitando recibos antigos. Após rotação autorizada somente em staging e correção do marcador de migrações/identificação de containers, o ciclo real passou integralmente.
 - [x] Testes locais focados da interface de duplicidade e serviço frontend passaram (13 testes), incluindo aviso persistente, dispensa por X, navegação ao contato e preservação do formulário.
-- [ ] Validar API Rails de duplicidade e frontend em staging com a mesma imagem candidata; o teste local da API não iniciou no Mac por falta do Ruby 3.4.4/Bundler 2.5.11 e de Docker, e as imagens `crcn-release-crm/frontend` ainda não existem no host.
+- [ ] Validar API Rails de duplicidade e frontend em staging com a mesma imagem candidata; os gitlinks atuais ainda não incluem os commits conhecidos da melhoria e precisam de revisão isolada antes desse teste.
 - [ ] Ensaiar o mesmo código e hooks que serão instalados, com imagem candidata e anterior, saúde estável, contrato API, funcionalidade de criação de contato/duplicidade e worker.
 - [ ] Forçar falhas confirmadas de frontend, CRM e smoke e comprovar rollback dos três serviços e retomada do worker.
 - [ ] Ensaiar timeout, falha parcial, perda de conexão, interrupção, drift e concorrência; resultado ambíguo deve exigir reconciliação sem rollback cego.

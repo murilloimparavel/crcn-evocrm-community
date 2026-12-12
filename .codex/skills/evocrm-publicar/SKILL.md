@@ -5,7 +5,7 @@ description: Preparar, acompanhar e validar publicações do EvoCRM via GitHub A
 
 # Publicar EvoCRM CRCN
 
-Use esta skill para conduzir uma publicação autorizada até um resultado verificável. O fluxo principal usa GitHub Actions para CI, build de imagens imutáveis e QA em staging; um executor SSH restrito na VPS executa apenas operações allowlisted. A skill deve preparar a mudança, acompanhar o run até um estado terminal e validar o ambiente real. Um push, imagem publicada ou resposta de aceite não prova que o serviço foi atualizado.
+Use esta skill para preparar e verificar publicações do EvoCRM. O fluxo inicial automatizado valida CRM e frontend em staging depois de CI verde na `main`. O executor faz um ciclo isolado de QA e rollback e encerra os serviços de ensaio. Esse fluxo não publica em produção nem deixa um site de staging permanentemente disponível.
 
 ## 1. Definir o escopo e preparar a mudança
 
@@ -21,9 +21,12 @@ Use esta skill para conduzir uma publicação autorizada até um resultado verif
 
 Consulte `.github/workflows/auto-release.yml` e confirme os gatilhos atuais antes de agir.
 
-- **Preparar staging sem promover:** em `main`, use `workflow_dispatch` de `Main release candidate`. Esse caminho constrói artefatos e executa QA/rollback isolados no staging; não deve promover produção. É o caminho explícito para ensaio manual.
-- **Fluxo automático:** um push em `main` após CI bem-sucedido pode iniciar a release coordenada. O workflow pode continuar até o job de produção se as condições e flags atuais permitirem. Antes de fazer merge/push, confira flags, Environments e autorização de produção. Não trate um push como staging-only sem verificar o YAML e as variáveis atuais.
-- **Repull de um módulo ou release seletiva:** use somente o workflow e executor específicos que estejam implementados, revisados e ensaiados. Confirme o alvo exato, o digest e quais serviços serão recriados. Não substitua um fluxo seletivo por promoção da stack completa.
+- **Fluxo inicial automático:** CI bem-sucedido de um push em `main` aciona `Main release candidate`. Ele valida os gitlinks fixados no agregador, constrói apenas CRM e frontend com tags de execução únicas e digests imutáveis, executa scan e ciclo isolado no staging, verifica QA/contrato/rollback e confirma que o ambiente foi limpo. O job não exige que os gitlinks sejam iguais às branches `main` dos módulos.
+- Antes do ensaio, confirme que os gitlinks de CRM e frontend contêm a funcionalidade solicitada. Um pipeline verde com SHAs antigos valida a automação e o comportamento daqueles SHAs, não código mais novo que ainda não foi aprovado no agregador.
+- **Ensaio manual:** `workflow_dispatch` é aceito apenas na `main` e roda o mesmo caminho staging-only.
+- Esse workflow não possui job de promoção nem usa credenciais de produção. Um resultado verde significa que o ciclo de staging e rollback passou; não significa que CRM/frontend ficaram no ar para navegação contínua nem que houve deploy em produção.
+- Para deploy permanente ou produção, não reutilize esse ensaio como se fosse promoção. Consulte documentação atualizada e exija fluxo próprio, autorização explícita e validação do estado real.
+- Não avance gitlinks como correção automática de falha. Revise individualmente a origem e o conteúdo de cada novo SHA antes de alterar o agregador.
 - Não mova tags como `teste` ou `latest` sem instrução explícita. Prefira digests imutáveis. Registre e confira tags protegidas antes e depois quando o pedido incluir preservá-las.
 
 ## 3. Disparar e acompanhar pelo GH CLI
@@ -52,18 +55,18 @@ Verifique explicitamente:
 
 1. O run usou o SHA esperado e o evento/branch autorizado.
 2. CI, testes, build, scan e proveniência passaram; os jobs necessários não foram ignorados inesperadamente.
-3. As imagens publicadas têm digests imutáveis e revisões de origem iguais aos gitlinks aprovados.
-4. `qa-on-vps` concluiu staging, QA de contrato, rollback ensaiado e limpeza, com recibo vinculado ao hash do manifesto.
-5. O job de promoção está ausente/bloqueado em um ensaio staging-only, ou concluiu sob autorização explícita de produção.
+3. As imagens publicadas têm digests imutáveis e revisões de origem iguais aos gitlinks aprovados individualmente.
+4. `qa-on-vps` concluiu o ciclo staging-only, QA de contrato, rollback ensaiado e limpeza, com recibo vinculado ao hash do manifesto.
+5. O estado final read-only do staging é `idle` e saudável. Isso confirma a limpeza após o ciclo, não disponibilidade contínua.
 6. O workflow de falha/issues terminou; uma issue é alerta para investigação, não prova de rollback ou recuperação.
 
 ## 4. Validar a VPS e o Coolify
 
 - Para a VPS `vps-caldas`, siga `.codex/skills/coolify-caldas/SKILL.md`. Confirme alias, host, serviço/UUID e ambiente antes de consultar ou escrever. Não adivinhe URL, UUID, usuário ou serviço.
-- Para status sem segredos, consulte o workflow de monitoramento e o comando SSH somente leitura adequado (`staging-status` ou `selective-status`). As chaves de staging são separadas das de produção, com host key fixada e forced commands. Não use uma chave de monitor para deploy.
-- Valide status do ciclo, serviços esperados, health, heartbeat do Sidekiq, versão/digest em execução, recibo atual e se o staging foi parado após o ensaio. `idle` pode ser saudável; um ciclo em progresso requer aguardar e consultar novamente.
+- Para status sem segredos, consulte o workflow de monitoramento ou, via SSH read-only, `sudo -n /usr/local/sbin/evocrm-staging-status-dispatch`. A resposta esperada após o ensaio é `idle/healthy`. A conta monitor possui chave e forced command próprios; não use essa chave para deploy.
+- Valide status do ciclo, serviços esperados, health, heartbeat do Sidekiq, versão/digest em execução, recibo atual e limpeza do staging ao final. `idle` é o estado esperado depois do ensaio; `cycle-in-progress` requer aguardar e consultar novamente.
 - Não despeje `.env`, `docker inspect` completo, `docker compose config` renderizado ou logs amplos. Limite a leitura a nomes de variáveis, labels, IDs/digests, status e linhas estritamente necessárias.
-- Para frontend, procure a URL de staging na configuração/labels do Coolify e confirme que ela aponta ao recurso isolado. Se não houver URL, não fabrique hostname nem teste a URL de produção como substituto. Valide localmente e no staging os endpoints/serviços disponíveis; registre a lacuna de navegação pública.
+- O ciclo atual encerra os containers de ensaio. Para uma mudança de frontend, valide localmente build, testes e navegação nos fluxos afetados; o ciclo staging valida a imagem e o contrato técnico. Não afirme navegação browser em staging a menos que exista um ambiente separado, ativo e com URL confirmada. Nunca use produção como substituto.
 
 ## 5. Regras de segurança e gates
 
