@@ -1,0 +1,102 @@
+name: Selective production promotion
+
+on:
+  workflow_dispatch:
+    inputs:
+      staging_run_id:
+        description: Successful auto-release run for the current main commit
+        required: true
+        type: string
+      confirm_production:
+        description: Type deploy to promote CRM, Sidekiq and frontend
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: evocrm-main-release
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    outputs:
+      manifest: ${{ steps.manifest.outputs.value }}
+      release_sha: ${{ steps.run.outputs.sha }}
+    steps:
+      - name: Verify approved staging run
+        id: run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.staging_run_id }}
+          CONFIRM: ${{ inputs.confirm_production }}
+          ENABLED: ${{ vars.SELECTIVE_PRODUCTION_DEPLOY_ENABLED }}
+          REQUEST_REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          [[ "$REQUEST_REF" == refs/heads/main && "$CONFIRM" == deploy && "$ENABLED" == true ]]
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]]
+          workflow_id=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/auto-release.yml" --jq '.id')
+          main_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" | jq -e \
+            --arg repo "$GITHUB_REPOSITORY" --arg sha "$main_sha" --argjson workflow "$workflow_id" \
+            '.workflow_id == $workflow and .repository.full_name == $repo and .head_repository.full_name == $repo and .head_branch == "main" and .head_sha == $sha and .status == "completed" and .conclusion == "success" and (.event == "workflow_run" or .event == "workflow_dispatch")' >/dev/null
+          echo "sha=$main_sha" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ steps.run.outputs.sha }}
+          persist-credentials: false
+      - name: Download verified candidate metadata
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.staging_run_id }}
+        run: |
+          set -euo pipefail
+          gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --name candidate-crm --dir candidate
+          gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --name candidate-frontend --dir candidate
+          python3 -m pip install PyYAML==6.0.3
+      - name: Bind candidate to the main gitlinks
+        id: manifest
+        env:
+          RELEASE_SHA: ${{ steps.run.outputs.sha }}
+        run: |
+          set -euo pipefail
+          python3 scripts/deploy/selective-artifact-request.py candidate "$RELEASE_SHA" > manifest.json
+          test "$(jq -r '.crm.source_sha' manifest.json)" = "$(git rev-parse HEAD:evo-ai-crm-community)"
+          test "$(jq -r '.frontend.source_sha' manifest.json)" = "$(git rev-parse HEAD:sofia-central-frontend)"
+          echo "value=$(jq -c . manifest.json)" >> "$GITHUB_OUTPUT"
+
+  promote:
+    needs: preflight
+    environment: production
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - name: Invoke restricted selective executor
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_SHA: ${{ needs.preflight.outputs.release_sha }}
+          MANIFEST: ${{ needs.preflight.outputs.manifest }}
+          DEPLOY_KEY: ${{ secrets.DEPLOY_EXECUTOR_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_EXECUTOR_KNOWN_HOSTS }}
+          DEPLOY_HOST: ${{ vars.DEPLOY_EXECUTOR_HOST }}
+          DEPLOY_PORT: ${{ vars.DEPLOY_EXECUTOR_PORT }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')" = "$RELEASE_SHA"
+          test -n "$DEPLOY_KEY" && test -n "$DEPLOY_KNOWN_HOSTS" && test -n "$DEPLOY_HOST"
+          umask 077
+          mkdir -p "$RUNNER_TEMP/evocrm-ssh"
+          trap 'rm -rf "$RUNNER_TEMP/evocrm-ssh"' EXIT
+          printf '%s\n' "$DEPLOY_KEY" > "$RUNNER_TEMP/evocrm-ssh/key"
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$RUNNER_TEMP/evocrm-ssh/known_hosts"
+          printf '%s\n' "$MANIFEST" > "$RUNNER_TEMP/evocrm-ssh/request.json"
+          ssh -T -p "${DEPLOY_PORT:-22}" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$RUNNER_TEMP/evocrm-ssh/known_hosts" -i "$RUNNER_TEMP/evocrm-ssh/key" \
+            "evocrm-deploy@$DEPLOY_HOST" selective-promote < "$RUNNER_TEMP/evocrm-ssh/request.json" > "$RUNNER_TEMP/evocrm-ssh/receipt.json"
+          jq -e --arg sha "$RELEASE_SHA" '.release_sha == $sha and .result == "healthy" and (.services | sort == ["evocrm_crm", "evocrm_crm_sidekiq", "evocrm_frontend"])' \
+            "$RUNNER_TEMP/evocrm-ssh/receipt.json" >/dev/null
+          echo "Selective production promotion verified for $RELEASE_SHA"
