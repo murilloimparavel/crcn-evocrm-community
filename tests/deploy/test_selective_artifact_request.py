@@ -16,7 +16,7 @@ class ArtifactRequestTest(unittest.TestCase):
     def setUp(self):
         self.release_sha = 'a' * 40
         self.artifacts = {}
-        for index, component in enumerate(('crm', 'frontend')):
+        for index, component in enumerate(('crm', 'frontend', 'processor', 'runtime')):
             self.artifacts[component] = {
                 'component': component,
                 'image': module.REPOSITORIES[component] + '@sha256:' + str(index + 1) * 64,
@@ -33,7 +33,7 @@ class ArtifactRequestTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             self.write_artifacts(directory)
             request = module.build(directory, self.release_sha)
-        self.assertEqual(request['schema_version'], 2)
+        self.assertEqual(request['schema_version'], 3)
         self.assertEqual(request['release_sha'], self.release_sha)
         self.assertEqual(request['crm']['digest'], self.artifacts['crm']['image'].split('@')[1])
         self.assertEqual(request['frontend']['digest'], self.artifacts['frontend']['image'].split('@')[1])

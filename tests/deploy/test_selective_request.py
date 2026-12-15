@@ -59,6 +59,22 @@ class ManifestTest(unittest.TestCase):
             module.staging_candidate(self.request, {}, {'crm': 'sha256:' + 'd' * 64,
                                                          'frontend': 'sha256:' + 'e' * 64})
 
+    def test_four_component_candidate_and_production_boundary(self):
+        request = dict(self.request, schema_version=3,
+                       processor={'source_sha': '1' * 40, 'digest': 'sha256:' + '2' * 64},
+                       runtime={'source_sha': '3' * 40, 'digest': 'sha256:' + '4' * 64})
+        baseline = {name: 'sha256:' + 'a' * 64 for name in module.SERVICES}
+        ids = {name: 'sha256:' + str(i + 1) * 64 for i, name in enumerate(('crm', 'frontend', 'processor', 'runtime'))}
+        images = module.staging_candidate(request, baseline, ids)['images']
+        self.assertEqual(images['evocrm_processor'], ids['processor'])
+        self.assertEqual(images['evocrm_bot_runtime'], ids['runtime'])
+        self.assertEqual(images['evocrm_crm_sidekiq'], ids['crm'])
+        self.assertEqual(images['evocrm_core'], baseline['evocrm_core'])
+        with self.assertRaises(ValueError):
+            module.staging_candidate(request, baseline, {k: v for k, v in ids.items() if k != 'runtime'})
+        with self.assertRaisesRegex(ValueError, 'Production supports only schema 2'):
+            module.selective_compose('services: {}', request)
+
     def test_selective_compose_changes_exactly_three_images(self):
         import yaml
         services = {name: {'image': 'example/' + name + ':latest', 'restart': 'always'}

@@ -55,6 +55,31 @@ class SelectiveStagingTest(unittest.TestCase):
         self.assertTrue(any('--skip-runtime-probe' in call for call in calls))
         self.assertTrue(any('--stop-only' in call for call in calls))
 
+    def test_four_component_release_requires_runtime_probe(self):
+        self.request.update(schema_version=3,
+                            processor={'source_sha': '1' * 40, 'digest': 'sha256:' + '2' * 64},
+                            runtime={'source_sha': '3' * 40, 'digest': 'sha256:' + '4' * 64})
+        calls = []
+        def cmd(args, **kwargs):
+            calls.append(args)
+            if '--candidate' in args:
+                self.assertNotIn('--skip-runtime-probe', args)
+                path = Path(args[args.index('--candidate') + 1])
+                candidate = json.loads(path.read_text())
+                (self.root / 'cycle-result.json').write_text(json.dumps({
+                    'candidate_manifest_sha256': hashlib.sha256(path.read_bytes()).hexdigest(),
+                    'release_manifest_sha256': candidate['release_manifest_sha256'],
+                    'qa_passed': True, 'contract_qa_passed': True,
+                    'rollback_rehearsed': True, 'stopped': True, 'runtime_probe': 'passed'}))
+            return subprocess.CompletedProcess(args, 0)
+        def metadata(ref):
+            component = next(name for name, repo in module.selective.REPOSITORIES.items() if ref.startswith(repo + '@'))
+            sha = self.request[component]['source_sha']
+            return {'org.opencontainers.image.source': module.selective.SOURCE_REPOSITORIES[component],
+                    'org.opencontainers.image.revision': sha, 'io.crcn.component.revision': sha}
+        module.run(self.request, self.root, self.compose, lambda ref: 'sha256:' + 'f' * 64, metadata, cmd)
+        self.assertTrue(any('--candidate' in call for call in calls))
+
     def test_failure_still_requests_staging_stop(self):
         calls = []
         def cmd(args, **kwargs):

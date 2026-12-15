@@ -1,0 +1,5 @@
+# Candidato de staging com quatro módulos
+
+O manifesto de staging versão 3 reúne as revisões fixadas e os digests imutáveis de CRM, frontend, processor e runtime. O CRM e seu Sidekiq usam a mesma imagem. Os demais serviços usam o baseline isolado de staging. O workflow exige que todos os builds e scans passem antes de solicitar o ciclo; a versão 3 exige também o probe sintético do runtime, o contrato, rollback e limpeza.
+
+O executor seletivo de produção aceita somente o manifesto versão 2. O ensaio não promove imagens nem prova funcionamento em produção. O executor instalado na VPS deve ser atualizado de forma coordenada e verificada antes da ativação do novo workflow, pois uma versão antiga rejeita o manifesto novo. Essa atualização e o ensaio exigem autorização própria. Os quatro gitlinks identificam os candidatos. O workflow knowledge-candidate-images roda na branch codex/staging-four-modules sem acesso ao executor. Artefatos registrados antes do scan servem para diagnóstico. Somente a aprovação dos quatro scans permite seguir para o ensaio.

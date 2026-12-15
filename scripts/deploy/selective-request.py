@@ -13,10 +13,14 @@ SERVICES = frozenset(('evocrm_auth', 'evocrm_auth_sidekiq', 'evocrm_crm',
                       'evocrm_crm_sidekiq', 'evocrm_core', 'evocrm_processor',
                       'evocrm_bot_runtime', 'evocrm_frontend', 'evocrm_gateway'))
 REPOSITORIES = {'crm': 'ghcr.io/murilloimparavel/crcn-release-crm',
-                'frontend': 'ghcr.io/murilloimparavel/crcn-release-frontend'}
+                'frontend': 'ghcr.io/murilloimparavel/crcn-release-frontend',
+                'processor': 'ghcr.io/murilloimparavel/crcn-release-processor',
+                'runtime': 'ghcr.io/murilloimparavel/crcn-release-runtime'}
 SOURCE_REPOSITORIES = {
     'crm': 'https://github.com/murilloimparavel/evo-ai-crm-community',
     'frontend': 'https://github.com/murilloimparavel/sofia-central-frontend',
+    'processor': 'https://github.com/murilloimparavel/evo-ai-processor-community',
+    'runtime': 'https://github.com/murilloimparavel/evo-bot-runtime',
 }
 
 
@@ -34,13 +38,14 @@ def parse(raw):
 
 
 def validate(request):
-    if not isinstance(request, dict) or set(request) != {'schema_version', 'release_sha', 'crm', 'frontend'}:
-        raise ValueError('Unexpected release manifest')
-    if type(request['schema_version']) is not int or request['schema_version'] != 2:
+    if not isinstance(request, dict) or type(request.get('schema_version')) is not int or request['schema_version'] not in (2, 3):
         raise ValueError('Unsupported schema')
+    components = ('crm', 'frontend') if request['schema_version'] == 2 else ('crm', 'frontend', 'processor', 'runtime')
+    if set(request) != {'schema_version', 'release_sha', *components}:
+        raise ValueError('Unexpected release manifest')
     if not isinstance(request['release_sha'], str) or not SHA.fullmatch(request['release_sha']):
         raise ValueError('Full aggregator release SHA required')
-    for component in ('crm', 'frontend'):
+    for component in components:
         item = request[component]
         if not isinstance(item, dict) or set(item) != {'source_sha', 'digest'}:
             raise ValueError('Invalid component manifest')
@@ -56,14 +61,18 @@ def staging_candidate(request, baseline, candidate_ids):
     validate(request)
     if not isinstance(baseline, dict) or set(baseline) != SERVICES:
         raise ValueError('Exact baseline service set required')
-    if not isinstance(candidate_ids, dict) or set(candidate_ids) != {'crm', 'frontend'}:
-        raise ValueError('Both candidate image IDs required')
+    components = set(immutable_references(request))
+    if not isinstance(candidate_ids, dict) or set(candidate_ids) != components:
+        raise ValueError('Exact candidate image IDs required')
     if any(not isinstance(v, str) or not DIGEST.fullmatch(v)
            for v in (*baseline.values(), *candidate_ids.values())):
         raise ValueError('Full local image IDs required')
     images = dict(baseline)
     images['evocrm_crm'] = images['evocrm_crm_sidekiq'] = candidate_ids['crm']
     images['evocrm_frontend'] = candidate_ids['frontend']
+    if request['schema_version'] == 3:
+        images['evocrm_processor'] = candidate_ids['processor']
+        images['evocrm_bot_runtime'] = candidate_ids['runtime']
     manifest_sha = hashlib.sha256(json.dumps(request, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
     return {'images': images, 'release_manifest_sha256': manifest_sha}
 
@@ -92,11 +101,13 @@ def immutable_references(request):
     """Construct fixed repository references, never accepting caller-supplied paths."""
     validate(request)
     return {name: REPOSITORIES[name] + '@' + request[name]['digest']
-            for name in ('crm', 'frontend')}
+            for name in (('crm', 'frontend') if request['schema_version'] == 2 else ('crm', 'frontend', 'processor', 'runtime'))}
 
 
 def selective_compose(raw, request):
     """Return a candidate Compose changing images for exactly the three targets."""
+    if request.get('schema_version') != 2:
+        raise ValueError('Production supports only schema 2')
     refs = immutable_references(request)
     document = yaml.safe_load(raw)
     if not isinstance(document, dict) or not isinstance(document.get('services'), dict):
