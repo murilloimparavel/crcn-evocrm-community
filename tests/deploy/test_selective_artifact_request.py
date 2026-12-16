@@ -38,6 +38,14 @@ class ArtifactRequestTest(unittest.TestCase):
         self.assertEqual(request['crm']['digest'], self.artifacts['crm']['image'].split('@')[1])
         self.assertEqual(request['frontend']['digest'], self.artifacts['frontend']['image'].split('@')[1])
 
+    def test_no_implicit_downgrade_when_four_component_artifacts_are_missing(self):
+        del self.artifacts['processor'], self.artifacts['runtime']
+        with tempfile.TemporaryDirectory() as directory:
+            self.write_artifacts(directory)
+            with self.assertRaises(FileNotFoundError):
+                module.build(directory, self.release_sha)
+            self.assertEqual(module.build(directory, self.release_sha, 2)['schema_version'], 2)
+
     def test_rejects_mixed_release_sha_or_repository(self):
         with tempfile.TemporaryDirectory() as directory:
             self.artifacts['frontend']['release_sha'] = 'f' * 40

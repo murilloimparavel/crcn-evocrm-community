@@ -109,8 +109,18 @@ def migrate(candidate):
                        name, *arguments], 480)
 
 
-def validate_selective_change(current, proposed):
+def processor_migration_status(heads, current):
+    # The Processor entrypoint runs "upgrade head", so multiple heads are unsafe.
+    expected = re.fullmatch(r'([A-Za-z0-9_]+) \(head\)', heads.strip())
+    if not expected or current.strip() != heads.strip():
+        raise RuntimeError('Processor migrations pending or Alembic head is ambiguous')
+    return expected.group(1)
+
+
+def validate_selective_change(current, proposed, four_components=False):
     targets = {'evocrm_crm', 'evocrm_crm_sidekiq', 'evocrm_frontend'}
+    if four_components:
+        targets.update(('evocrm_processor', 'evocrm_bot_runtime'))
     if not isinstance(current, dict) or not isinstance(proposed, dict):
         raise ValueError('Invalid selective Compose')
     if not targets.issubset(current.get('services', {})) or not targets.issubset(proposed.get('services', {})):
@@ -121,6 +131,11 @@ def validate_selective_change(current, proposed):
         'evocrm_crm_sidekiq': r'ghcr\.io/murilloimparavel/crcn-release-crm@sha256:[a-f0-9]{64}',
         'evocrm_frontend': r'ghcr\.io/murilloimparavel/crcn-release-frontend@sha256:[a-f0-9]{64}',
     }
+    if four_components:
+        patterns.update({
+            'evocrm_processor': r'ghcr\.io/murilloimparavel/crcn-release-processor@sha256:[a-f0-9]{64}',
+            'evocrm_bot_runtime': r'ghcr\.io/murilloimparavel/crcn-release-runtime@sha256:[a-f0-9]{64}',
+        })
     for name in targets:
         image = proposed['services'][name].get('image', '')
         if not isinstance(image, str) or not re.fullmatch(patterns[name], image):
@@ -141,16 +156,18 @@ def private_compose(path, expected):
     return yaml.safe_load(path.read_text())
 
 
-def selective_preflight(candidate):
+def selective_preflight(candidate, four_components=False):
     proposed = private_compose(Path(candidate), ROOT / 'selective-candidate-compose.private.yml')
     original = private_compose(ROOT / 'selective-previous-compose.private.yml',
                                ROOT / 'selective-previous-compose.private.yml')
-    validate_selective_change(original, proposed)
+    validate_selective_change(original, proposed, four_components)
     before = stores()
     # Coolify renders networks, mounts and environment separately from its source Compose.
     # Run the read-only migration check using that effective configuration.
     effective = yaml.safe_load((DIRECTORY / 'docker-compose.yml').read_text())
     effective['services']['evocrm_crm']['image'] = proposed['services']['evocrm_crm']['image']
+    if four_components:
+        effective['services']['evocrm_processor']['image'] = proposed['services']['evocrm_processor']['image']
     temporary = ROOT / 'selective-migration-compose.private.yml'
     temporary.write_text(yaml.safe_dump(effective, sort_keys=False))
     try:
@@ -164,6 +181,13 @@ def selective_preflight(candidate):
         if result.returncode:
             raise RuntimeError('Read-only migration status check failed')
         result_status = migration_status(log_path.read_text(errors='replace'))
+        if four_components:
+            alembic = compose + ['run', '-T', '--rm', '--no-deps', '--entrypoint', 'alembic', 'evocrm_processor']
+            with log_path.open('a') as log:
+                heads, current = (subprocess.check_output(alembic + [operation], stderr=log,
+                                                          text=True, timeout=120)
+                                  for operation in ('heads', 'current'))
+            result_status['processor_head'] = processor_migration_status(heads, current)
         if stores() != before:
             raise RuntimeError('Datastore containers changed during read-only migration preflight')
         print(json.dumps({**result_status, 'migration_preflight': 'read-only'}))
@@ -201,6 +225,8 @@ def main():
         migrate(arguments[0])
     elif operation == 'selective-preflight' and len(arguments) == 1:
         selective_preflight(arguments[0])
+    elif operation == 'selective-preflight' and len(arguments) == 2 and arguments[1] == '--schema-v3':
+        selective_preflight(arguments[0], four_components=True)
     elif operation == 'smoke' and len(arguments) == 1 and re.fullmatch('[a-f0-9]{40}', arguments[0]):
         smoke()
     else:

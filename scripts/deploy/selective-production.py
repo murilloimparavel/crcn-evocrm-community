@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fail-closed selective promotion for CRM, its worker, and frontend."""
+"""Fail-closed selective promotion for two or four components."""
 import fcntl
 import datetime as dt
 import hashlib
@@ -58,14 +58,14 @@ def image_metadata(reference):
 def verify_staging(request, receipt, candidate, candidate_path, inspect_image=image_id,
                    inspect_metadata=image_metadata, now=None):
     selective.validate(request)
-    if request['schema_version'] != 2:
-        raise ValueError('Production supports only schema 2')
     manifest_hash = canonical_hash(request)
     if receipt.get('release_manifest_sha256') != manifest_hash:
         raise ValueError('Staging receipt belongs to another release manifest')
     if not all(receipt.get(key) is True for key in ('qa_passed', 'contract_qa_passed', 'rollback_rehearsed', 'stopped')):
         raise ValueError('Staging QA or rollback evidence is incomplete')
-    if receipt.get('runtime_probe') != 'skipped-selective-targets-exclude-bot-runtime':
+    expected_probe = ('passed' if request['schema_version'] == 3 else
+                      'skipped-selective-targets-exclude-bot-runtime')
+    if receipt.get('runtime_probe') != expected_probe:
         raise ValueError('Unexpected selective runtime-probe scope')
     if receipt.get('candidate_manifest_sha256') != hashlib.sha256(Path(candidate_path).read_bytes()).hexdigest():
         raise ValueError('Candidate image map differs from the staging receipt')
@@ -73,7 +73,7 @@ def verify_staging(request, receipt, candidate, candidate_path, inspect_image=im
         raise ValueError('Staging candidate is not bound to the exact release')
     refs = selective.immutable_references(request)
     for name, reference in refs.items():
-        target = 'evocrm_crm' if name == 'crm' else 'evocrm_frontend'
+        target = 'evocrm_bot_runtime' if name == 'runtime' else 'evocrm_' + name
         expected = inspect_image(reference)
         if candidate['images'].get(target) != expected:
             raise ValueError('Staged image identity does not match the immutable release digest')
@@ -93,8 +93,9 @@ def verify_staging(request, receipt, candidate, candidate_path, inspect_image=im
 
 
 def verify_backup(request, backup, now=None):
-    if not isinstance(backup, dict) or backup.get('release_sha') != request['crm']['source_sha']:
-        raise ValueError('Backup belongs to a different CRM source revision')
+    expected_sha = request['release_sha'] if request['schema_version'] == 3 else request['crm']['source_sha']
+    if not isinstance(backup, dict) or backup.get('release_sha') != expected_sha:
+        raise ValueError('Backup belongs to a different release revision')
     if not all(backup.get(key) is True for key in
                ('roundtrip_verified', 'database_restore_verified', 'offsite_verified')):
         raise ValueError('Backup, restore or offsite evidence is incomplete')
@@ -122,13 +123,13 @@ def require_current_main(config, request):
         raise ValueError('Obsolete or non-main release')
 
 
-def verify_baseline(document):
+def verify_baseline(document, targets=TARGETS):
     if not isinstance(document, dict) or not isinstance(document.get('services'), dict):
         raise ValueError('Invalid production Compose')
     services = document['services']
     if not adapter.REQUIRED.issubset(services) or not {'postgres', 'redis'}.issubset(services):
         raise ValueError('Production Compose service set is incomplete')
-    for name in TARGETS:
+    for name in targets:
         service = services[name]
         if not adapter.IMAGE.fullmatch(service.get('image', '')) or not service.get('healthcheck'):
             raise ValueError('Selective rollback baseline requires immutable image and healthcheck: ' + name)
@@ -157,8 +158,9 @@ def write_state(path, release_sha, phase):
 
 def execute(request, config, inspect_image=image_id):
     selective.validate(request)
-    if request['schema_version'] != 2:
-        raise ValueError('Production supports only schema 2')
+    four_components = request['schema_version'] == 3
+    if four_components and config.get('selective_v3_enabled') is not True:
+        raise ValueError('Four-component selective production is not approved')
     if config.get('enabled') is not True or config.get('baseline_approved') is not True or config.get('selective_enabled') is not True:
         raise ValueError('Selective production activation and baseline are not approved')
     require_current_main(config, request)
@@ -179,14 +181,11 @@ def execute(request, config, inspect_image=image_id):
                              enabled=True, resource=SERVICE_RESOURCE, application_only=True)
     raw = client.current()
     previous = __import__('yaml').safe_load(raw)
-    verify_baseline(previous)
+    images = selective.target_images(request)
+    targets = frozenset(images)
+    verify_baseline(previous, targets)
     candidate_raw = selective.selective_compose(raw, request)
-    images = {
-        'evocrm_crm': selective.immutable_references(request)['crm'],
-        'evocrm_crm_sidekiq': selective.immutable_references(request)['crm'],
-        'evocrm_frontend': selective.immutable_references(request)['frontend'],
-    }
-    release = {'resource': SERVICE_RESOURCE, 'targets': TARGETS, 'images': images,
+    release = {'resource': SERVICE_RESOURCE, 'targets': targets, 'images': images,
                'expected_compose_sha256': adapter.compose_hash(raw),
                'previous_compose': raw, 'candidate_compose': candidate_raw}
     state_dir = ROOT.resolve()
@@ -208,7 +207,8 @@ def execute(request, config, inspect_image=image_id):
             try:
                 write_state(state_path, request['release_sha'], 'staging-evidence-verified')
                 main_verification()
-                run_hook(config, 'selective_preflight_command', log, str(preflight_compose))
+                run_hook(config, 'selective_preflight_command', log, str(preflight_compose),
+                         *(['--schema-v3'] if four_components else []))
                 verify_backup(request, read_private_json(ROOT / 'backup-receipt.private.json'))
                 write_state(state_path, request['release_sha'], 'draining')
                 drain_attempted = True
@@ -243,7 +243,7 @@ def main():
     config = executor.read_private(ROOT / 'config.json')
     execute(request, config)
     print(json.dumps({'release_sha': request['release_sha'], 'result': 'healthy',
-                      'services': sorted(TARGETS)}, sort_keys=True))
+                      'services': sorted(selective.target_images(request))}, sort_keys=True))
 
 
 if __name__ == '__main__':

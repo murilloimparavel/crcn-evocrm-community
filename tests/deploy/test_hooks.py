@@ -20,6 +20,14 @@ class ProductionHooks(unittest.TestCase):
             with self.subTest(output=output), self.assertRaises(RuntimeError):
                 hooks.migration_status(output)
 
+    def test_processor_requires_exact_single_applied_head(self):
+        self.assertEqual(hooks.processor_migration_status('abcd (head)\n', 'abcd (head)'), 'abcd')
+        for heads, current in [('abcd (head)', ''), ('abcd (head)', '1234'),
+                               ('abcd (head)', '1234 (head)'), ('', ''),
+                               ('abcd (head)\n1234 (head)', 'abcd (head)\n1234 (head)')]:
+            with self.subTest(heads=heads, current=current), self.assertRaises(RuntimeError):
+                hooks.processor_migration_status(heads, current)
+
     def test_resume_keeps_active_workers_running(self):
         with patch.object(hooks.subprocess, 'check_output', return_value='false\n'), patch.object(hooks, 'run') as run:
             hooks.resume()
@@ -78,6 +86,19 @@ class ProductionHooks(unittest.TestCase):
                     invalid['services']['evocrm_crm_sidekiq']['image'] = 'ghcr.io/murilloimparavel/crcn-release-crm@sha256:' + 'c' * 64
                 with self.assertRaises(ValueError):
                     hooks.validate_selective_change(current, invalid)
+
+    def test_four_component_change_requires_explicit_preflight_and_correct_repositories(self):
+        components = {'evocrm_crm': 'crm', 'evocrm_crm_sidekiq': 'crm', 'evocrm_frontend': 'frontend',
+                      'evocrm_processor': 'processor', 'evocrm_bot_runtime': 'runtime'}
+        current = {'services': {name: {'image': 'previous'} for name in components}}
+        proposed = {'services': {name: {'image': 'ghcr.io/murilloimparavel/crcn-release-' + component +
+                                        '@sha256:' + 'a' * 64} for name, component in components.items()}}
+        with self.assertRaises(ValueError):
+            hooks.validate_selective_change(current, proposed)
+        hooks.validate_selective_change(current, proposed, four_components=True)
+        proposed['services']['evocrm_processor']['image'] = proposed['services']['evocrm_bot_runtime']['image']
+        with self.assertRaises(ValueError):
+            hooks.validate_selective_change(current, proposed, four_components=True)
 
     def test_selective_change_rejects_unpinned_images(self):
         current = {'services': {name: {'image': 'previous'}

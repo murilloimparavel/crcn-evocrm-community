@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the fixed CRM/frontend staging request from verified image artifacts."""
+"""Build the selective request from verified image artifacts."""
 import json
 import importlib.util
 from pathlib import Path
@@ -16,11 +16,12 @@ validate = request_module.validate
 
 SHA = re.compile(r'[0-9a-f]{40}\Z')
 DIGEST = re.compile(r'sha256:[0-9a-f]{64}\Z')
-def build(directory, release_sha):
+def build(directory, release_sha, schema_version=3):
     if not isinstance(release_sha, str) or not SHA.fullmatch(release_sha):
         raise ValueError('Full aggregator release SHA required')
-    request = {'schema_version': 3, 'release_sha': release_sha}
-    for component in ('crm', 'frontend', 'processor', 'runtime'):
+    request = {'schema_version': schema_version, 'release_sha': release_sha}
+    components = ('crm', 'frontend') if schema_version == 2 else ('crm', 'frontend', 'processor', 'runtime')
+    for component in components:
         artifact = json.loads((Path(directory) / (component + '.json')).read_text())
         if not isinstance(artifact, dict) or set(artifact) != {
                 'component', 'image', 'release_sha', 'source_sha', 'source_repository'}:
@@ -37,6 +38,6 @@ def build(directory, release_sha):
 
 
 if __name__ == '__main__':
-    if len(sys.argv) != 3:
-        raise SystemExit('Usage: selective-artifact-request.py ARTIFACT_DIRECTORY RELEASE_SHA')
-    print(json.dumps(build(sys.argv[1], sys.argv[2]), sort_keys=True, separators=(',', ':')))
+    if len(sys.argv) not in (3, 4) or (len(sys.argv) == 4 and sys.argv[3] not in ('2', '3')):
+        raise SystemExit('Usage: selective-artifact-request.py ARTIFACT_DIRECTORY RELEASE_SHA [2|3]')
+    print(json.dumps(build(sys.argv[1], sys.argv[2], int(sys.argv[3]) if len(sys.argv) == 4 else 3), sort_keys=True, separators=(',', ':')))

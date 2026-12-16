@@ -54,6 +54,43 @@ class SelectiveProductionGates(unittest.TestCase):
             module.verify_staging(self.request, self.receipt, self.candidate,
                                   self.candidate_path, inspect_image=inspect, inspect_metadata=metadata)
 
+    def four_component_request(self):
+        return dict(self.request, schema_version=3,
+                    processor={'source_sha': '1' * 40, 'digest': 'sha256:' + '2' * 64},
+                    runtime={'source_sha': '3' * 40, 'digest': 'sha256:' + '4' * 64})
+
+    def test_v3_requires_runtime_probe_and_exact_processor_and_runtime_images(self):
+        request = self.four_component_request()
+        refs = module.selective.immutable_references(request)
+        ids = {name: 'sha256:' + str(i) * 64 for i, name in enumerate(refs, 1)}
+        candidate = module.selective.staging_candidate(request, self.candidate['images'], ids)
+        self.candidate_path.write_text(json.dumps(candidate))
+        receipt = dict(self.receipt, release_manifest_sha256=module.canonical_hash(request),
+                       candidate_manifest_sha256=hashlib.sha256(self.candidate_path.read_bytes()).hexdigest())
+        by_ref = {ref: name for name, ref in refs.items()}
+        def labels(ref):
+            name = by_ref[ref]
+            return {'org.opencontainers.image.source': module.selective.SOURCE_REPOSITORIES[name],
+                    'org.opencontainers.image.revision': request[name]['source_sha'],
+                    'io.crcn.component.revision': request[name]['source_sha']}
+        def verify():
+            return module.verify_staging(request, receipt, candidate, self.candidate_path,
+                                         lambda ref: ids[by_ref[ref]], labels)
+        with self.assertRaisesRegex(ValueError, 'runtime-probe'):
+            verify()
+        receipt['runtime_probe'] = 'passed'
+        self.assertEqual(verify(), module.canonical_hash(request))
+        for name in ('processor', 'runtime'):
+            with patch.dict(ids, {name: 'sha256:' + '9' * 64}), self.assertRaisesRegex(ValueError, 'identity'):
+                verify()
+
+    def test_v3_requires_independent_activation(self):
+        with patch.object(module, 'require_current_main') as require_main:
+            with self.assertRaisesRegex(ValueError, 'Four-component'):
+                module.execute(self.four_component_request(), dict(enabled=True, baseline_approved=True,
+                                                                   selective_enabled=True))
+        require_main.assert_not_called()
+
     def test_backup_gate_requires_fresh_restore_and_offsite(self):
         recovered = Path(self.temp.name) / 'recovered.dump'
         recovered.write_bytes(b'synthetic backup fixture')
@@ -63,6 +100,9 @@ class SelectiveProductionGates(unittest.TestCase):
                   'verified_at': dt.datetime.now(dt.timezone.utc).isoformat(),
                   'recovered_path': str(recovered)}
         module.verify_backup(self.request, backup)
+        with self.assertRaisesRegex(ValueError, 'different release'):
+            module.verify_backup(self.four_component_request(), backup)
+        module.verify_backup(self.four_component_request(), dict(backup, release_sha=self.request['release_sha']))
         backup['offsite_verified'] = False
         with self.assertRaisesRegex(ValueError, 'incomplete'):
             module.verify_backup(self.request, backup)

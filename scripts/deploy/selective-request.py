@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate the fixed CRM/frontend release manifest without executing it."""
+"""Validate the selective release manifest without executing it."""
 import json
 import datetime as dt
 import hashlib
@@ -104,17 +104,22 @@ def immutable_references(request):
             for name in (('crm', 'frontend') if request['schema_version'] == 2 else ('crm', 'frontend', 'processor', 'runtime'))}
 
 
-def selective_compose(raw, request):
-    """Return a candidate Compose changing images for exactly the three targets."""
-    if request.get('schema_version') != 2:
-        raise ValueError('Production supports only schema 2')
+def target_images(request):
     refs = immutable_references(request)
+    targets = {'evocrm_crm': refs['crm'], 'evocrm_crm_sidekiq': refs['crm'],
+               'evocrm_frontend': refs['frontend']}
+    if request['schema_version'] == 3:
+        targets.update(evocrm_processor=refs['processor'], evocrm_bot_runtime=refs['runtime'])
+    return targets
+
+
+def selective_compose(raw, request):
+    """Change only the images in the validated manifest's service set."""
+    targets = target_images(request)
     document = yaml.safe_load(raw)
     if not isinstance(document, dict) or not isinstance(document.get('services'), dict):
         raise ValueError('Invalid production Compose')
     services = document['services']
-    targets = {'evocrm_crm': refs['crm'], 'evocrm_crm_sidekiq': refs['crm'],
-               'evocrm_frontend': refs['frontend']}
     if not set(targets).issubset(services):
         raise ValueError('Missing target service')
     for name in targets:

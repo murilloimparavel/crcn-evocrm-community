@@ -72,7 +72,13 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual(images['evocrm_core'], baseline['evocrm_core'])
         with self.assertRaises(ValueError):
             module.staging_candidate(request, baseline, {k: v for k, v in ids.items() if k != 'runtime'})
-        with self.assertRaisesRegex(ValueError, 'Production supports only schema 2'):
+        import yaml
+        services = {name: {'image': image} for name, image in baseline.items()}
+        candidate = yaml.safe_load(module.selective_compose(yaml.safe_dump({'services': services}), request))
+        changed = {name for name in services if candidate['services'][name] != services[name]}
+        self.assertEqual(changed, {'evocrm_crm', 'evocrm_crm_sidekiq', 'evocrm_frontend',
+                                   'evocrm_processor', 'evocrm_bot_runtime'})
+        with self.assertRaisesRegex(ValueError, 'Missing target service'):
             module.selective_compose('services: {}', request)
 
     def test_selective_compose_changes_exactly_three_images(self):
