@@ -178,7 +178,8 @@ def smoke():
     run(['docker', 'exec', 'evocrm_gateway-' + RESOURCE, 'wget', '-q', '-O',
          '/dev/null', 'http://127.0.0.1:3030/ready'], 30)
     for url in ('https://crm.caldasindica.com',):
-        with urllib.request.urlopen(url, timeout=20) as response:
+        request = urllib.request.Request(url, headers={'User-Agent': 'EvoCRM-Healthcheck/1.0'})
+        with urllib.request.urlopen(request, timeout=20) as response:
             if response.status != 200:
                 raise RuntimeError('Public smoke check failed')
 

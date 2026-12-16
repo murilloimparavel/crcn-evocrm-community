@@ -84,3 +84,16 @@ class ProductionHooks(unittest.TestCase):
                                 for name in ('evocrm_crm', 'evocrm_crm_sidekiq', 'evocrm_frontend')}}
         with self.assertRaises(ValueError):
             hooks.validate_selective_change(current, current)
+
+    def test_public_smoke_uses_accepted_healthcheck_agent(self):
+        from unittest.mock import MagicMock
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'datastores-before.private.json').write_text('{}')
+            response = MagicMock()
+            response.__enter__.return_value.status = 200
+            with patch.object(hooks, 'ROOT', root), patch.object(hooks, 'stores', return_value={}), \
+                    patch.object(hooks, 'run'), patch.object(hooks.urllib.request, 'urlopen', return_value=response) as request:
+                hooks.smoke()
+            sent = request.call_args.args[0]
+            self.assertEqual(sent.get_header('User-agent'), 'EvoCRM-Healthcheck/1.0')
