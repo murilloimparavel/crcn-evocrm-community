@@ -54,3 +54,46 @@ class ProductionHooks(unittest.TestCase):
     def test_migration_rejects_paths_outside_the_private_candidate(self):
         with self.assertRaises(ValueError):
             hooks.migrate('/tmp/untrusted-compose.yml')
+
+    def test_selective_change_preserves_everything_except_target_images(self):
+        import copy
+        current = {'services': {name: {'image': 'previous', 'environment': {'MODE': 'production'}}
+                                for name in ('evocrm_crm', 'evocrm_crm_sidekiq', 'evocrm_frontend', 'postgres')},
+                   'volumes': {'database': {}}}
+        proposed = copy.deepcopy(current)
+        for name in ('evocrm_crm', 'evocrm_crm_sidekiq'):
+            proposed['services'][name]['image'] = 'ghcr.io/murilloimparavel/crcn-release-crm@sha256:' + 'a' * 64
+        proposed['services']['evocrm_frontend']['image'] = 'ghcr.io/murilloimparavel/crcn-release-frontend@sha256:' + 'b' * 64
+        hooks.validate_selective_change(current, proposed)
+        for change in ('datastore', 'target_environment', 'volume', 'worker_image'):
+            with self.subTest(change=change):
+                invalid = copy.deepcopy(proposed)
+                if change == 'datastore':
+                    invalid['services']['postgres']['image'] = 'changed'
+                elif change == 'target_environment':
+                    invalid['services']['evocrm_crm']['environment']['MODE'] = 'changed'
+                elif change == 'volume':
+                    invalid['volumes']['database']['changed'] = True
+                else:
+                    invalid['services']['evocrm_crm_sidekiq']['image'] = 'ghcr.io/murilloimparavel/crcn-release-crm@sha256:' + 'c' * 64
+                with self.assertRaises(ValueError):
+                    hooks.validate_selective_change(current, invalid)
+
+    def test_selective_change_rejects_unpinned_images(self):
+        current = {'services': {name: {'image': 'previous'}
+                                for name in ('evocrm_crm', 'evocrm_crm_sidekiq', 'evocrm_frontend')}}
+        with self.assertRaises(ValueError):
+            hooks.validate_selective_change(current, current)
+
+    def test_public_smoke_uses_accepted_healthcheck_agent(self):
+        from unittest.mock import MagicMock
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'datastores-before.private.json').write_text('{}')
+            response = MagicMock()
+            response.__enter__.return_value.status = 200
+            with patch.object(hooks, 'ROOT', root), patch.object(hooks, 'stores', return_value={}), \
+                    patch.object(hooks, 'run'), patch.object(hooks.urllib.request, 'urlopen', return_value=response) as request:
+                hooks.smoke()
+            sent = request.call_args.args[0]
+            self.assertEqual(sent.get_header('User-agent'), 'EvoCRM-Healthcheck/1.0')

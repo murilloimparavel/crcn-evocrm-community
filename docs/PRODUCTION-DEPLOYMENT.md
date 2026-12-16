@@ -62,8 +62,19 @@ o ensaio efêmero de staging e seu rollback foram aprovados.
 
 ## Caminhos de produção
 
-Os scripts e gates de executor de produção ainda existem no repositório, mas
-não são chamados pelo fluxo automático desta etapa. Não os invoque diretamente
-e não assuma que seus hooks ou configuração estão instalados e atuais na VPS.
-Um eventual workflow de produção deve ser objeto de implementação, revisão e
-autorização próprios.
+O workflow `selective-production.yml` oferece promoção manual de CRM, Sidekiq
+e frontend a partir de um ciclo de staging concluído. Ele confere o run, a
+`main` atual e os gitlinks antes de enviar o manifesto ao dispatcher restrito.
+O executor no host verifica novamente o recibo, os digests, o backup e os gates.
+
+Antes de ativar `SELECTIVE_PRODUCTION_DEPLOY_ENABLED`, confirme a instalação
+revisada do dispatcher e do executor seletivo, os hooks de preflight, drain,
+retomada e smoke, a configuração privada e o backup restaurado com cópia
+externa verificada nas últimas 24 horas. A configuração do host também exige
+`enabled`, `baseline_approved` e `selective_enabled`. Um ciclo aprovado em
+staging deve corresponder ao mesmo manifesto de produção.
+
+Com os controles ativos, execute o workflow na `main`, informe o ID do ciclo
+aprovado e confirme `deploy`. Se houver timeout ou resultado incerto, reconcilie
+o estado registrado no host antes de repetir a operação. A recuperação automática
+de banco permanece desativada.

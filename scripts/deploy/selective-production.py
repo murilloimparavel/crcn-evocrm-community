@@ -197,6 +197,9 @@ def execute(request, config, inspect_image=image_id):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise ValueError('Another deployment owns the resource lock') from None
+        previous_compose = ROOT / 'selective-previous-compose.private.yml'
+        previous_compose.write_text(raw)
+        os.chmod(previous_compose, 0o600)
         preflight_compose.write_text(candidate_raw)
         os.chmod(preflight_compose, 0o600)
         with (ROOT / 'selective-production.private.log').open('a') as log:

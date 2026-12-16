@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Root-owned hooks for the fixed production stack."""
+import copy
 import json
 import os
 from pathlib import Path
@@ -108,40 +109,66 @@ def migrate(candidate):
                        name, *arguments], 480)
 
 
-def selective_preflight(candidate):
-    path = Path(candidate)
-    expected = ROOT / 'selective-candidate-compose.private.yml'
+def validate_selective_change(current, proposed):
+    targets = {'evocrm_crm', 'evocrm_crm_sidekiq', 'evocrm_frontend'}
+    if not isinstance(current, dict) or not isinstance(proposed, dict):
+        raise ValueError('Invalid selective Compose')
+    if not targets.issubset(current.get('services', {})) or not targets.issubset(proposed.get('services', {})):
+        raise ValueError('Missing selective services')
+    normalized = copy.deepcopy(proposed)
+    patterns = {
+        'evocrm_crm': r'ghcr\.io/murilloimparavel/crcn-release-crm@sha256:[a-f0-9]{64}',
+        'evocrm_crm_sidekiq': r'ghcr\.io/murilloimparavel/crcn-release-crm@sha256:[a-f0-9]{64}',
+        'evocrm_frontend': r'ghcr\.io/murilloimparavel/crcn-release-frontend@sha256:[a-f0-9]{64}',
+    }
+    for name in targets:
+        image = proposed['services'][name].get('image', '')
+        if not isinstance(image, str) or not re.fullmatch(patterns[name], image):
+            raise ValueError('Invalid selective image')
+        normalized['services'][name]['image'] = current['services'][name].get('image')
+    if proposed['services']['evocrm_crm']['image'] != proposed['services']['evocrm_crm_sidekiq']['image']:
+        raise ValueError('CRM and worker images differ')
+    if normalized != current:
+        raise ValueError('Selective preflight changed configuration outside target images')
+
+
+def private_compose(path, expected):
     if path != expected or path.is_symlink():
-        raise ValueError('Unexpected selective preflight Compose path')
+        raise ValueError('Unexpected selective Compose path')
     details = path.stat()
-    if details.st_uid != 0 or details.st_mode & 0o077:
-        raise ValueError('Selective preflight Compose must remain private')
-    proposed = yaml.safe_load(path.read_text())
-    current = yaml.safe_load((DIRECTORY / 'docker-compose.yml').read_text())
-    if set(proposed.get('services', {})) != set(current.get('services', {})):
-        raise ValueError('Selective preflight changed the service set')
-    targets = ('evocrm_crm', 'evocrm_crm_sidekiq', 'evocrm_frontend')
-    for name in set(current['services']) - set(targets):
-        if proposed['services'][name] != current['services'][name]:
-            raise ValueError('Selective preflight changed an unrelated service')
-    crm_image = proposed['services']['evocrm_crm'].get('image', '')
-    if not re.fullmatch(r'ghcr\.io/murilloimparavel/crcn-release-crm@sha256:[a-f0-9]{64}', crm_image):
-        raise ValueError('Selective preflight requires the approved immutable CRM image')
+    if details.st_uid != 0 or details.st_mode & 0o077 or not path.is_file():
+        raise ValueError('Selective Compose must remain private')
+    return yaml.safe_load(path.read_text())
+
+
+def selective_preflight(candidate):
+    proposed = private_compose(Path(candidate), ROOT / 'selective-candidate-compose.private.yml')
+    original = private_compose(ROOT / 'selective-previous-compose.private.yml',
+                               ROOT / 'selective-previous-compose.private.yml')
+    validate_selective_change(original, proposed)
     before = stores()
-    compose = ['docker', 'compose', '--project-directory', str(DIRECTORY), '--project-name',
-               RESOURCE, '--env-file', str(DIRECTORY / '.env'), '-f', str(path)]
-    log_path = ROOT / 'selective-migration-status.private.log'
-    with log_path.open('w') as log:
-        result = subprocess.run(compose + ['run', '-T', '--rm', '--no-deps', '--entrypoint', 'bundle',
-                                'evocrm_crm', 'exec', 'rails', 'db:migrate:status'],
-                                stdout=log, stderr=subprocess.STDOUT, timeout=300)
-    if result.returncode:
-        raise RuntimeError('Read-only migration status check failed')
-    text = log_path.read_text(errors='replace')
-    result_status = migration_status(text)
-    if stores() != before:
-        raise RuntimeError('Datastore containers changed during read-only migration preflight')
-    print(json.dumps({**result_status, 'migration_preflight': 'read-only'}))
+    # Coolify renders networks, mounts and environment separately from its source Compose.
+    # Run the read-only migration check using that effective configuration.
+    effective = yaml.safe_load((DIRECTORY / 'docker-compose.yml').read_text())
+    effective['services']['evocrm_crm']['image'] = proposed['services']['evocrm_crm']['image']
+    temporary = ROOT / 'selective-migration-compose.private.yml'
+    temporary.write_text(yaml.safe_dump(effective, sort_keys=False))
+    try:
+        compose = ['docker', 'compose', '--project-directory', str(DIRECTORY), '--project-name',
+                   RESOURCE, '--env-file', str(DIRECTORY / '.env'), '-f', str(temporary)]
+        log_path = ROOT / 'selective-migration-status.private.log'
+        with log_path.open('w') as log:
+            result = subprocess.run(compose + ['run', '-T', '--rm', '--no-deps', '--entrypoint', 'bundle',
+                                    'evocrm_crm', 'exec', 'rails', 'db:migrate:status'],
+                                    stdout=log, stderr=subprocess.STDOUT, timeout=300)
+        if result.returncode:
+            raise RuntimeError('Read-only migration status check failed')
+        result_status = migration_status(log_path.read_text(errors='replace'))
+        if stores() != before:
+            raise RuntimeError('Datastore containers changed during read-only migration preflight')
+        print(json.dumps({**result_status, 'migration_preflight': 'read-only'}))
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def smoke():
@@ -151,7 +178,8 @@ def smoke():
     run(['docker', 'exec', 'evocrm_gateway-' + RESOURCE, 'wget', '-q', '-O',
          '/dev/null', 'http://127.0.0.1:3030/ready'], 30)
     for url in ('https://crm.caldasindica.com',):
-        with urllib.request.urlopen(url, timeout=20) as response:
+        request = urllib.request.Request(url, headers={'User-Agent': 'EvoCRM-Healthcheck/1.0'})
+        with urllib.request.urlopen(request, timeout=20) as response:
             if response.status != 200:
                 raise RuntimeError('Public smoke check failed')
 
