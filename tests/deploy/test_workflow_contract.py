@@ -36,7 +36,7 @@ class ProductionWorkflowContract(unittest.TestCase):
     def test_only_crm_and_frontend_are_built_from_pinned_gitlinks(self):
         workflow = load_workflow('auto-release.yml')
         modules = {item['name']: item for item in workflow['jobs']['images']['strategy']['matrix']['include']}
-        self.assertEqual(set(modules), {'crm', 'frontend'})
+        self.assertEqual(set(modules), {'crm', 'frontend', 'processor', 'runtime'})
         verify = next(step for step in workflow['jobs']['images']['steps']
                       if step.get('name') == 'Verify pinned component revision')
         self.assertIn('git rev-parse "$RELEASE_SHA:$SOURCE_PATH"', verify['run'])
@@ -45,7 +45,7 @@ class ProductionWorkflowContract(unittest.TestCase):
                               if step.get('name') == 'Checkout pinned modules')
         self.assertEqual(
             image_checkout['env']['SUBMODULES_TO_CHECKOUT'],
-            '["evo-ai-crm-community","sofia-central-frontend"]')
+            '["evo-ai-crm-community","sofia-central-frontend","evo-ai-processor-community","evo-bot-runtime"]')
         validate_checkout = next(step for step in workflow['jobs']['validate']['steps']
                                   if step.get('name') == 'Checkout pinned modules')
         self.assertEqual(validate_checkout['env']['SUBMODULES_TO_CHECKOUT'],
@@ -73,7 +73,7 @@ class ProductionWorkflowContract(unittest.TestCase):
         self.assertEqual(qa_job['environment'], 'staging')
         steps = qa_job['steps']
         names = [step.get('name') for step in steps]
-        build_index = names.index('Build CRM/frontend staging request')
+        build_index = names.index('Build four-component staging request')
         staging_index = names.index('Run isolated staging QA and rollback')
         status_index = names.index('Confirm staging resources were cleaned up')
         self.assertLess(build_index, staging_index)

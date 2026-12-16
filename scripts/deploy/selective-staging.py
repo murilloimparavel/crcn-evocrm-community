@@ -67,7 +67,10 @@ def run(request, root=ROOT, compose_path=COMPOSE, inspect_image=image_id,
     atomic_json(path, candidate)
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
     try:
-        command(['python3', str(HERE / 'staging-cycle.py'), '--allow-local-candidate', '--skip-runtime-probe', '--candidate', str(path)],
+        cycle = ['python3', str(HERE / 'staging-cycle.py'), '--allow-local-candidate', '--candidate', str(path)]
+        if request['schema_version'] == 2:
+            cycle.append('--skip-runtime-probe')
+        command(cycle,
                 check=True, capture_output=True, text=True, timeout=1800)
         receipt_path = root / 'cycle-result.json'
         receipt = json.loads(receipt_path.read_text())
@@ -78,7 +81,8 @@ def run(request, root=ROOT, compose_path=COMPOSE, inspect_image=image_id,
             raise RuntimeError('Staging receipt belongs to another release manifest')
         if not all(receipt.get(k) is True for k in ('qa_passed', 'contract_qa_passed', 'rollback_rehearsed', 'stopped')):
             raise RuntimeError('Staging QA/rollback/cleanup gate failed')
-        if receipt.get('runtime_probe') != 'skipped-selective-targets-exclude-bot-runtime':
+        expected_probe = ('skipped-selective-targets-exclude-bot-runtime' if request['schema_version'] == 2 else 'passed')
+        if receipt.get('runtime_probe') != expected_probe:
             raise RuntimeError('Staging receipt has unexpected runtime-probe scope')
         manifest_sha = hashlib.sha256(json.dumps(request, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
         receipt_dir = root / 'selective-receipts'

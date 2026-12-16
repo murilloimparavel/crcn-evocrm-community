@@ -19,8 +19,8 @@ DIGEST = re.compile(r'sha256:[0-9a-f]{64}\Z')
 def build(directory, release_sha):
     if not isinstance(release_sha, str) or not SHA.fullmatch(release_sha):
         raise ValueError('Full aggregator release SHA required')
-    request = {'schema_version': 2, 'release_sha': release_sha}
-    for component in ('crm', 'frontend'):
+    request = {'schema_version': 3, 'release_sha': release_sha}
+    for component in ('crm', 'frontend', 'processor', 'runtime'):
         artifact = json.loads((Path(directory) / (component + '.json')).read_text())
         if not isinstance(artifact, dict) or set(artifact) != {
                 'component', 'image', 'release_sha', 'source_sha', 'source_repository'}:

@@ -58,6 +58,8 @@ def image_metadata(reference):
 def verify_staging(request, receipt, candidate, candidate_path, inspect_image=image_id,
                    inspect_metadata=image_metadata, now=None):
     selective.validate(request)
+    if request['schema_version'] != 2:
+        raise ValueError('Production supports only schema 2')
     manifest_hash = canonical_hash(request)
     if receipt.get('release_manifest_sha256') != manifest_hash:
         raise ValueError('Staging receipt belongs to another release manifest')
@@ -155,6 +157,8 @@ def write_state(path, release_sha, phase):
 
 def execute(request, config, inspect_image=image_id):
     selective.validate(request)
+    if request['schema_version'] != 2:
+        raise ValueError('Production supports only schema 2')
     if config.get('enabled') is not True or config.get('baseline_approved') is not True or config.get('selective_enabled') is not True:
         raise ValueError('Selective production activation and baseline are not approved')
     require_current_main(config, request)
