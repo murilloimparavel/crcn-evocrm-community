@@ -111,7 +111,8 @@ jobs:
             org.opencontainers.image.revision=${{ steps.source.outputs.revision }}
             io.crcn.component.revision=${{ steps.source.outputs.revision }}
           tags: ghcr.io/murilloimparavel/crcn-release-${{ matrix.name }}:sha-${{ env.RELEASE_SHA }}-run-${{ github.run_id }}-attempt-${{ github.run_attempt }}
-          cache-from: type=gha,scope=staging-${{ matrix.name }}
+          # Refresh OS packages when producing release candidates.
+          no-cache: true
           cache-to: type=gha,scope=staging-${{ matrix.name }},mode=max
       - name: Record image digest
         env:
