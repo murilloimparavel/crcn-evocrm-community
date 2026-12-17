@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 import urllib.request
 import yaml
 
@@ -76,8 +77,35 @@ def selective_resume():
     for name in SELECTIVE_WORKERS:
         status = subprocess.check_output(worker_command(name, "puts(p['quiet'].to_s)"), text=True, timeout=45).strip()
         if status == 'true':
+            restart_started = time.time()
             run(['docker', 'restart', name + '-' + RESOURCE], 120)
-        run(worker_command(name, "abort 'worker still quiet' if p['quiet'].to_s=='true'"), 45)
+            wait_for_restarted_worker(name, restart_started)
+        else:
+            run(worker_command(name, "abort 'worker still quiet' if p['quiet'].to_s=='true'"), 45)
+
+
+def wait_for_restarted_worker(name, restart_started):
+    deadline = time.monotonic() + 120
+    ruby = ("abort 'worker not resumed' unless p['started_at'].to_f >= " + str(restart_started)
+            + " && p['quiet'].to_s == 'false'")
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError('CRM worker did not resume before timeout')
+        try:
+            result = subprocess.run(worker_command(name, ruby), stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL, timeout=min(10, remaining))
+            if result.returncode == 0:
+                return
+        except subprocess.TimeoutExpired:
+            pass
+        time.sleep(min(2, max(0, deadline - time.monotonic())))
+
+
+def selective_crm_quiet_check():
+    # LOOKUP aborts if the local worker has no matching Sidekiq process entry.
+    run(worker_command('evocrm_crm_sidekiq',
+        "abort 'CRM worker is not quiet and idle' unless p['quiet'].to_s=='true' && p['busy'].to_s=='0'"), 45)
 
 
 def migrate(candidate):
@@ -110,16 +138,22 @@ def migrate(candidate):
 
 
 def processor_migration_status(heads, current):
-    # The Processor entrypoint runs "upgrade head", so multiple heads are unsafe.
     expected = re.fullmatch(r'([A-Za-z0-9_]+) \(head\)', heads.strip())
     if not expected or current.strip() != heads.strip():
         raise RuntimeError('Processor migrations pending or Alembic head is ambiguous')
     return expected.group(1)
 
 
-def validate_selective_change(current, proposed, four_components=False):
-    targets = {'evocrm_crm', 'evocrm_crm_sidekiq', 'evocrm_frontend'}
+def validate_selective_change(current, proposed, schema=2, four_components=False):
     if four_components:
+        if schema != 2:
+            raise ValueError('Conflicting selective schemas')
+        schema = 3
+    crm_targets = {'evocrm_crm', 'evocrm_crm_sidekiq'}
+    if schema not in (2, 3, 4):
+        raise ValueError('Unsupported selective schema')
+    targets = crm_targets | ({'evocrm_frontend'} if schema in (2, 3) else set())
+    if schema == 3:
         targets.update(('evocrm_processor', 'evocrm_bot_runtime'))
     if not isinstance(current, dict) or not isinstance(proposed, dict):
         raise ValueError('Invalid selective Compose')
@@ -131,7 +165,7 @@ def validate_selective_change(current, proposed, four_components=False):
         'evocrm_crm_sidekiq': r'ghcr\.io/murilloimparavel/crcn-release-crm@sha256:[a-f0-9]{64}',
         'evocrm_frontend': r'ghcr\.io/murilloimparavel/crcn-release-frontend@sha256:[a-f0-9]{64}',
     }
-    if four_components:
+    if schema == 3:
         patterns.update({
             'evocrm_processor': r'ghcr\.io/murilloimparavel/crcn-release-processor@sha256:[a-f0-9]{64}',
             'evocrm_bot_runtime': r'ghcr\.io/murilloimparavel/crcn-release-runtime@sha256:[a-f0-9]{64}',
@@ -156,17 +190,19 @@ def private_compose(path, expected):
     return yaml.safe_load(path.read_text())
 
 
-def selective_preflight(candidate, four_components=False):
+def selective_preflight(candidate, schema=2):
     proposed = private_compose(Path(candidate), ROOT / 'selective-candidate-compose.private.yml')
     original = private_compose(ROOT / 'selective-previous-compose.private.yml',
                                ROOT / 'selective-previous-compose.private.yml')
-    validate_selective_change(original, proposed, four_components)
+    validate_selective_change(original, proposed, schema)
     before = stores()
     # Coolify renders networks, mounts and environment separately from its source Compose.
     # Run the read-only migration check using that effective configuration.
     effective = yaml.safe_load((DIRECTORY / 'docker-compose.yml').read_text())
     effective['services']['evocrm_crm']['image'] = proposed['services']['evocrm_crm']['image']
-    if four_components:
+    if schema == 4:
+        effective['services']['evocrm_crm_sidekiq']['image'] = proposed['services']['evocrm_crm_sidekiq']['image']
+    if schema == 3:
         effective['services']['evocrm_processor']['image'] = proposed['services']['evocrm_processor']['image']
     temporary = ROOT / 'selective-migration-compose.private.yml'
     temporary.write_text(yaml.safe_dump(effective, sort_keys=False))
@@ -181,7 +217,7 @@ def selective_preflight(candidate, four_components=False):
         if result.returncode:
             raise RuntimeError('Read-only migration status check failed')
         result_status = migration_status(log_path.read_text(errors='replace'))
-        if four_components:
+        if schema == 3:
             alembic = compose + ['run', '-T', '--rm', '--no-deps', '--entrypoint', 'alembic', 'evocrm_processor']
             with log_path.open('a') as log:
                 heads, current = (subprocess.check_output(alembic + [operation], stderr=log,
@@ -221,12 +257,16 @@ def main():
         selective_drain()
     elif operation == 'selective-resume' and not arguments:
         selective_resume()
+    elif operation == 'selective-crm-quiet-check' and not arguments:
+        selective_crm_quiet_check()
     elif operation == 'migrate' and len(arguments) == 1:
         migrate(arguments[0])
     elif operation == 'selective-preflight' and len(arguments) == 1:
         selective_preflight(arguments[0])
     elif operation == 'selective-preflight' and len(arguments) == 2 and arguments[1] == '--schema-v3':
-        selective_preflight(arguments[0], four_components=True)
+        selective_preflight(arguments[0], schema=3)
+    elif operation == 'selective-crm-preflight' and len(arguments) == 1:
+        selective_preflight(arguments[0], schema=4)
     elif operation == 'smoke' and len(arguments) == 1 and re.fullmatch('[a-f0-9]{40}', arguments[0]):
         smoke()
     else:

@@ -80,6 +80,29 @@ class Adapter(unittest.TestCase):
                          [unittest.mock.call(name) for name in ('evocrm_crm', 'evocrm_crm_sidekiq', 'evocrm_frontend')])
         self.assertEqual(self.health.wait.call_count, 4)
 
+    def test_rollback_rechecks_worker_immediately_before_replacement(self):
+        targets = {'evocrm_crm', 'evocrm_crm_sidekiq'}
+        images = {name: self.images[name] for name in targets}
+        candidate = yaml.safe_load(self.current)
+        for name in targets:
+            candidate['services'][name]['image'] = images[name]
+        release = {'resource': a.RESOURCE, 'targets': targets, 'images': images,
+                   'expected_compose_sha256': a.compose_hash(self.current),
+                   'previous_compose': self.current, 'candidate_compose': yaml.safe_dump(candidate)}
+        self.client.application_only = True
+        self.smoke.side_effect = RuntimeError('smoke failed')
+        checked = []
+        def guard(name):
+            checked.append(name)
+            if name == 'evocrm_crm_sidekiq':
+                raise a.ReconciliationRequired('worker restarted')
+        with self.assertRaises(a.ReconciliationRequired):
+            a._promote(self.client, release, self.health, self.smoke, self.private_dir,
+                       before_rollback_application=guard)
+        self.assertEqual(checked, ['evocrm_crm', 'evocrm_crm_sidekiq'])
+        self.assertEqual([call.args[0] for call in self.client.start_application.call_args_list],
+                         ['evocrm_crm', 'evocrm_crm_sidekiq', 'evocrm_crm'])
+
     def test_selective_promotion_rejects_non_target_changes(self):
         targets = {'evocrm_crm', 'evocrm_crm_sidekiq', 'evocrm_frontend'}
         images = {name: 'ghcr.io/murilloimparavel/crcn-release-crm@sha256:' + '3' * 64 for name in targets}
@@ -94,6 +117,27 @@ class Adapter(unittest.TestCase):
         with self.assertRaisesRegex(a.DeploymentError, 'non-application service'):
             a.promote(self.client, release, self.health, self.smoke, self.private_dir)
         self.client.set_compose.assert_not_called()
+
+    def test_rollback_guard_prevents_replacing_a_worker_that_may_be_consuming(self):
+        targets = {'evocrm_crm', 'evocrm_crm_sidekiq'}
+        images = {name: self.images[name] for name in targets}
+        candidate = yaml.safe_load(self.current)
+        for name in targets:
+            candidate['services'][name]['image'] = images[name]
+        release = {'resource': a.RESOURCE, 'targets': targets, 'images': images,
+                   'expected_compose_sha256': a.compose_hash(self.current),
+                   'previous_compose': self.current, 'candidate_compose': yaml.safe_dump(candidate)}
+        self.client.application_only = True
+        self.smoke.side_effect = RuntimeError('smoke failed')
+        checked = []
+        def guard():
+            raise a.ReconciliationRequired('worker may be consuming')
+        with self.assertRaises(a.ReconciliationRequired):
+            a._promote(self.client, release, self.health, self.smoke, self.private_dir,
+                       before_application=checked.append, before_rollback=guard)
+        self.assertEqual(checked, ['evocrm_crm', 'evocrm_crm_sidekiq'])
+        self.assertEqual([call.args[0] for call in self.client.start_application.call_args_list], checked)
+        self.assertEqual(self.client.set_compose.call_args_list[-1].args[0], self.current)
     def test_environment_only_change_is_deployed_and_smoke_checked(self):
         release=a.plan(self.current,self.old)
         candidate=yaml.safe_load(release['candidate_compose'])
@@ -225,3 +269,19 @@ class ApplicationOnly(unittest.TestCase):
         self.assertEqual([x.args[0] for x in client.start_application.call_args_list],['evocrm_crm','evocrm_bot_runtime'])
         self.assertEqual([x.args[0] for x in health.wait.call_args_list],[{'evocrm_crm':images['evocrm_crm']},{'evocrm_bot_runtime':images['evocrm_bot_runtime']},images])
         client.deploy.assert_not_called()
+
+    def test_rechecks_before_worker_after_web_health_wait(self):
+        events = []
+        client = Mock(application_only=True)
+        health = Mock()
+        client.start_application.side_effect = lambda name: events.append(('start', name))
+        health.wait.side_effect = lambda images: events.append(('health', tuple(images)))
+        images = {'evocrm_crm': 'new-web', 'evocrm_crm_sidekiq': 'new-worker'}
+        def check(name):
+            events.append(('check', name))
+            if name == 'evocrm_crm_sidekiq':
+                raise a.ReconciliationRequired('worker restarted')
+        with self.assertRaises(a.ReconciliationRequired):
+            a.apply_images(client, images, set(images), health, check)
+        self.assertEqual(events, [('check', 'evocrm_crm'), ('start', 'evocrm_crm'),
+                                  ('health', ('evocrm_crm',)), ('check', 'evocrm_crm_sidekiq')])

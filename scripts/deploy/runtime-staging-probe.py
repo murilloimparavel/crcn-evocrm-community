@@ -9,6 +9,19 @@ import urllib.request
 import uuid
 
 calls, replies = [], []
+DEBOUNCE_SECONDS = 60
+DEDUP_OBSERVATION_SECONDS = 65
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def make_opener():
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -30,6 +43,8 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
+    # Synthetic traffic must resolve directly on the staging network.
+    opener = make_opener()
     server = ThreadingHTTPServer(('0.0.0.0', 18999), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -44,12 +59,12 @@ def main():
                      'outgoing_url': 'http://evocrm_processor:18999/a2a/mock',
                      # Keep enough room for serialized requests even when staging is
                      # under load; the assertion covers aggregation, not a 2s SLA.
-                     'postback_url': 'http://evocrm_processor:18999/postback', 'bot_config': {'debounce_time': 60}}
+                     'postback_url': 'http://evocrm_processor:18999/postback', 'bot_config': {'debounce_time': DEBOUNCE_SECONDS}}
             events.append(event)
         def send(event):
             request = urllib.request.Request('http://evocrm_bot_runtime:8080/events', data=json.dumps(event).encode(),
                 headers={'Content-Type': 'application/json', 'X-Bot-Runtime-Secret': os.environ['QA_BOT_SECRET']})
-            with urllib.request.urlopen(request, timeout=10) as result:
+            with opener.open(request, timeout=10) as result:
                 if result.status != 202:
                     raise RuntimeError('Runtime did not durably accept QA event')
         for event in events:
@@ -76,13 +91,14 @@ def main():
                 'batch_id_present': bool(batch), 'batch_id_is_debounce': batch.startswith('debounce:'),
                 'delivery_prefix_matches': delivery_id.startswith(batch + ':')}))
         send(events[-1])
-        time.sleep(3)
+        time.sleep(DEDUP_OBSERVATION_SECONDS)
         if len(calls) != 1 or len(replies) != 1:
             raise RuntimeError('Completed event was processed again')
         print(json.dumps({'synthetic_runtime_probe': True, 'all_three_facts_preserved': True,
                           'dedup_verified': True, 'ai_calls': len(calls), 'postbacks': len(replies)}))
     finally:
         server.shutdown()
+        server.server_close()
 
 
 if __name__ == '__main__':
