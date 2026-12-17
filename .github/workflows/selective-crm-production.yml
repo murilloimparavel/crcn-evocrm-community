@@ -40,12 +40,12 @@ jobs:
           set -euo pipefail
           [[ "$REQUEST_REF" == refs/heads/main && "$CONFIRM" == deploy && "$ENABLED" == true ]]
           [[ "$RUN_ID" =~ ^[0-9]+$ ]]
-          workflow_id=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/auto-release.yml" --jq '.id')
+          workflow_id=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/crm-candidate.yml" --jq '.id')
           main_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')
           test "$WORKFLOW_SHA" = "$main_sha"
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" | jq -e \
             --arg repo "$GITHUB_REPOSITORY" --arg sha "$main_sha" --argjson workflow "$workflow_id" \
-            '.workflow_id == $workflow and .repository.full_name == $repo and .head_repository.full_name == $repo and .head_branch == "main" and .head_sha == $sha and .status == "completed" and .conclusion == "success" and (.event == "workflow_run" or .event == "workflow_dispatch")' >/dev/null
+            '.workflow_id == $workflow and .repository.full_name == $repo and .head_repository.full_name == $repo and .head_branch == "main" and .head_sha == $sha and .status == "completed" and .conclusion == "success" and .event == "workflow_dispatch"' >/dev/null
           echo "sha=$main_sha" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -58,7 +58,7 @@ jobs:
         run: |
           set -euo pipefail
           gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --name candidate-crm --dir candidate
-      - name: Bind CRM digest and source to main gitlink
+      - name: Bind CRM digest to the reviewed candidate and unchanged gitlink
         id: manifest
         env:
           RELEASE_SHA: ${{ steps.run.outputs.sha }}
@@ -67,7 +67,7 @@ jobs:
           test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
           test "$(git ls-tree HEAD evo-ai-crm-community | cut -d' ' -f1)" = 160000
           python3 scripts/deploy/selective-artifact-request.py candidate "$RELEASE_SHA" --schema-version 4 > manifest.json
-          test "$(jq -r '.crm.source_sha' manifest.json)" = "$(git rev-parse HEAD:evo-ai-crm-community)"
+          python3 .github/scripts/crm-candidate-policy.py verify-manifest manifest.json
           echo "value=$(jq -c . manifest.json)" >> "$GITHUB_OUTPUT"
 
   stage:

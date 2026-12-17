@@ -1,0 +1,112 @@
+name: Build reviewed CRM candidate
+
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+  actions: read
+  packages: write
+
+concurrency:
+  group: evocrm-reviewed-crm-candidate
+  cancel-in-progress: false
+
+jobs:
+  candidate:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Require current main and successful CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')" = "$RELEASE_SHA"
+          gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$RELEASE_SHA&event=push&branch=main&per_page=100" |
+            jq -e --arg sha "$RELEASE_SHA" --arg repo "$GITHUB_REPOSITORY" \
+              'any(.workflow_runs[]; .head_sha == $sha and .head_branch == "main" and .event == "push" and .repository.full_name == $repo and .head_repository.full_name == $repo and .status == "completed" and .conclusion == "success")' >/dev/null
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Checkout reviewed CRM patch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SUBMODULES_SSH_KEYS: ${{ secrets.SUBMODULES_SSH_KEYS }}
+          SUBMODULES_TO_CHECKOUT: '["evo-ai-crm-community"]'
+          CHECKOUT_CRM_CANDIDATE: '1'
+        run: python3 .github/scripts/checkout-submodules.py
+      - name: Verify candidate revision
+        id: source
+        env:
+          RELEASE_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
+          source_sha="$(git -C evo-ai-crm-community rev-parse HEAD)"
+          test "$source_sha" = acae4d77bdc7700a9316cc8c85c838cb46419b1e
+          echo "revision=$source_sha" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@b5ca514318bd6ebac0fb2aedd5d36ec1b5c232a2
+      - uses: docker/login-action@74a5d142397b4f367a81961eba4e8cd7edddf772
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build immutable CRM image
+        id: build
+        uses: docker/build-push-action@14487ce63c7a62a4a324b0bfb37086795e31c6c1
+        with:
+          context: evo-ai-crm-community
+          file: evo-ai-crm-community/docker/Dockerfile
+          platforms: linux/amd64
+          push: true
+          build-args: GIT_SHA=${{ steps.source.outputs.revision }}
+          provenance: mode=max
+          sbom: true
+          labels: |
+            org.opencontainers.image.source=https://github.com/murilloimparavel/evo-ai-crm-community
+            org.opencontainers.image.revision=${{ steps.source.outputs.revision }}
+            io.crcn.component.revision=${{ steps.source.outputs.revision }}
+          tags: ghcr.io/murilloimparavel/crcn-release-crm:reviewed-${{ github.sha }}-run-${{ github.run_id }}-attempt-${{ github.run_attempt }}
+          cache-from: type=gha,scope=staging-crm
+          cache-to: type=gha,scope=staging-crm,mode=max
+      - name: Scan CRM image
+        uses: aquasecurity/trivy-action@38b337fff0a2f984d5be173c99e3f633438167ec
+        with:
+          image-ref: ghcr.io/murilloimparavel/crcn-release-crm@${{ steps.build.outputs.digest }}
+          severity: CRITICAL,HIGH
+          exit-code: '1'
+          ignore-unfixed: false
+      - name: Record scanned candidate
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          RELEASE_SHA: ${{ github.sha }}
+          SOURCE_SHA: ${{ steps.source.outputs.revision }}
+        run: |
+          set -euo pipefail
+          mkdir -p candidate
+          python3 - <<'PYTHON'
+          import json, os
+          digest = os.environ['DIGEST']
+          import re
+          if not re.fullmatch(r'sha256:[0-9a-f]{64}', digest):
+              raise SystemExit('Invalid image digest')
+          candidate = {
+              'component': 'crm',
+              'image': 'ghcr.io/murilloimparavel/crcn-release-crm@' + digest,
+              'release_sha': os.environ['RELEASE_SHA'],
+              'source_sha': os.environ['SOURCE_SHA'],
+              'source_repository': 'https://github.com/murilloimparavel/evo-ai-crm-community',
+          }
+          with open('candidate/crm.json', 'w') as output:
+              json.dump(candidate, output)
+          PYTHON
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: candidate-crm
+          path: candidate/crm.json
+          if-no-files-found: error
+          retention-days: 7

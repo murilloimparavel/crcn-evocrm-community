@@ -33,18 +33,18 @@ class CRMWorkflowContract(unittest.TestCase):
         self.assertGreaterEqual(jobs['promote']['timeout-minutes'], 180)
         self.assertLessEqual(jobs['promote']['timeout-minutes'], 360)
 
-    def test_candidate_is_bound_to_successful_run_main_and_gitlink(self):
+    def test_candidate_is_bound_to_successful_run_main_and_reviewed_policy(self):
         steps = self.workflow['jobs']['preflight']['steps']
         gate, checkout, download, manifest = steps
         for expected in ('refs/heads/main', '"$CONFIRM" == deploy', '"$ENABLED" == true',
-                         'auto-release.yml', '.workflow_id == $workflow',
+                         'crm-candidate.yml', '.workflow_id == $workflow',
                          '.head_sha == $sha', '.conclusion == "success"',
-                         '.head_repository.full_name == $repo'):
+                         '.head_repository.full_name == $repo', '.event == "workflow_dispatch"'):
             self.assertIn(expected, gate['run'])
         self.assertEqual(checkout['with']['persist-credentials'], False)
         self.assertIn('--name candidate-crm', download['run'])
-        for expected in ('--schema-version 4', 'git rev-parse HEAD:evo-ai-crm-community',
-                         'git ls-tree HEAD evo-ai-crm-community', '.crm.source_sha'):
+        for expected in ('--schema-version 4', 'git ls-tree HEAD evo-ai-crm-community',
+                         'verify-manifest manifest.json'):
             self.assertIn(expected, manifest['run'])
         auto = yaml.safe_load((ROOT / '.github/workflows/auto-release.yml').read_text())
         images = auto['jobs']['images']['steps']
@@ -109,7 +109,7 @@ class CRMWorkflowContract(unittest.TestCase):
             gh = root / 'gh'
             gh.write_text("""#!/bin/bash
 case "$2" in
-  */actions/workflows/auto-release.yml) echo 42 ;;
+  */actions/workflows/crm-candidate.yml) echo 42 ;;
   */git/ref/heads/main) echo "$WORKFLOW_SHA" ;;
   */actions/runs/123) printf '{"workflow_id":42,"repository":{"full_name":"org/repo"},"head_repository":{"full_name":"org/repo"},"head_branch":"main","head_sha":"%s","status":"completed","conclusion":"%s","event":"workflow_dispatch"}' "$WORKFLOW_SHA" "$RUN_CONCLUSION" ;;
   *) exit 1 ;;
