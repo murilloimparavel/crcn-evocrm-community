@@ -213,7 +213,7 @@ def verify_staging(request, receipt, candidate, candidate_path, inspect_image=im
 def verify_backup(request, backup, now=None):
     expected_sha = request['release_sha'] if request['schema_version'] == 3 else request['crm']['source_sha']
     if not isinstance(backup, dict) or backup.get('release_sha') != expected_sha:
-        raise ValueError('Backup belongs to a different CRM source revision')
+        raise ValueError('Backup belongs to a different release revision')
     if not all(backup.get(key) is True for key in
                ('roundtrip_verified', 'database_restore_verified', 'offsite_verified')):
         raise ValueError('Backup, restore or offsite evidence is incomplete')

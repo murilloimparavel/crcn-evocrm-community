@@ -19,7 +19,7 @@ DIGEST = re.compile(r'sha256:[0-9a-f]{64}\Z')
 def build(directory, release_sha, schema_version=3):
     if not isinstance(release_sha, str) or not SHA.fullmatch(release_sha):
         raise ValueError('Full aggregator release SHA required')
-    if type(schema_version) is not int or schema_version not in (3, 4):
+    if type(schema_version) is not int or schema_version not in (2, 3, 4):
         raise ValueError('Unsupported artifact request schema')
     request = {'schema_version': schema_version, 'release_sha': release_sha}
     for component in request_module.COMPONENTS[schema_version]:
@@ -46,7 +46,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('artifact_directory')
     parser.add_argument('release_sha')
-    parser.add_argument('--schema-version', type=int, choices=(3, 4), default=3)
+    parser.add_argument('--schema-version', type=int, choices=(2, 3, 4), default=3)
     args = parser.parse_args()
     print(json.dumps(build(args.artifact_directory, args.release_sha, args.schema_version),
                      sort_keys=True, separators=(',', ':')))

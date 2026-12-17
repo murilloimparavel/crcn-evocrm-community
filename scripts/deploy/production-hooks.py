@@ -122,7 +122,11 @@ def processor_migration_status(heads, current):
     return expected.group(1)
 
 
-def validate_selective_change(current, proposed, schema=2):
+def validate_selective_change(current, proposed, schema=2, four_components=False):
+    if four_components:
+        if schema != 2:
+            raise ValueError('Conflicting selective schemas')
+        schema = 3
     crm_targets = {'evocrm_crm', 'evocrm_crm_sidekiq'}
     if schema not in (2, 3, 4):
         raise ValueError('Unsupported selective schema')
