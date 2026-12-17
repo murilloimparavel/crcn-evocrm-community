@@ -59,6 +59,24 @@ class ProductionHooks(unittest.TestCase):
         self.assertEqual(run.call_count, 1)
         self.assertIn('evocrm_crm_sidekiq-' + hooks.RESOURCE, run.call_args.args[0])
 
+    def test_crm_quiet_check_requires_local_worker_quiet_and_idle(self):
+        with patch.object(hooks, 'run') as run:
+            hooks.selective_crm_quiet_check()
+        command, timeout = run.call_args.args
+        self.assertEqual(command[:3], ['docker', 'exec', 'evocrm_crm_sidekiq-' + hooks.RESOURCE])
+        ruby = command[-1]
+        self.assertIn("abort 'worker missing' unless p", ruby)
+        self.assertIn("p['quiet'].to_s=='true' && p['busy'].to_s=='0'", ruby)
+        self.assertNotIn('quiet!', ruby)
+        self.assertEqual(timeout, 45)
+
+    def test_crm_quiet_check_dispatches_without_arguments(self):
+        with patch.object(hooks.os, 'geteuid', return_value=0), \
+                patch.object(hooks.sys, 'argv', ['hooks', 'selective-crm-quiet-check']), \
+                patch.object(hooks, 'selective_crm_quiet_check') as check:
+            hooks.main()
+        check.assert_called_once_with()
+
     def test_migration_rejects_paths_outside_the_private_candidate(self):
         with self.assertRaises(ValueError):
             hooks.migrate('/tmp/untrusted-compose.yml')
@@ -105,6 +123,45 @@ class ProductionHooks(unittest.TestCase):
                                 for name in ('evocrm_crm', 'evocrm_crm_sidekiq', 'evocrm_frontend')}}
         with self.assertRaises(ValueError):
             hooks.validate_selective_change(current, current)
+
+    def test_schema_four_allows_only_matching_crm_images(self):
+        import copy
+        current = {'services': {name: {'image': 'previous', 'environment': {'MODE': 'production'}}
+                                for name in ('evocrm_crm', 'evocrm_crm_sidekiq', 'evocrm_frontend', 'postgres')},
+                   'volumes': {'database': {}}}
+        proposed = copy.deepcopy(current)
+        for name in ('evocrm_crm', 'evocrm_crm_sidekiq'):
+            proposed['services'][name]['image'] = 'ghcr.io/murilloimparavel/crcn-release-crm@sha256:' + 'a' * 64
+        hooks.validate_selective_change(current, proposed, schema=4)
+        # Schema 2 still requires a pinned frontend image.
+        with self.assertRaises(ValueError):
+            hooks.validate_selective_change(current, proposed)
+        for change in ('frontend', 'datastore', 'environment', 'volume', 'worker', 'unpinned'):
+            with self.subTest(change=change):
+                invalid = copy.deepcopy(proposed)
+                if change == 'frontend':
+                    invalid['services']['evocrm_frontend']['image'] = 'ghcr.io/murilloimparavel/crcn-release-frontend@sha256:' + 'b' * 64
+                elif change == 'datastore':
+                    invalid['services']['postgres']['image'] = 'changed'
+                elif change == 'environment':
+                    invalid['services']['evocrm_crm']['environment']['MODE'] = 'changed'
+                elif change == 'volume':
+                    invalid['volumes']['database']['changed'] = True
+                elif change == 'worker':
+                    invalid['services']['evocrm_crm_sidekiq']['image'] = 'ghcr.io/murilloimparavel/crcn-release-crm@sha256:' + 'c' * 64
+                else:
+                    invalid['services']['evocrm_crm']['image'] = 'latest'
+                with self.assertRaises(ValueError):
+                    hooks.validate_selective_change(current, invalid, schema=4)
+        with self.assertRaises(ValueError):
+            hooks.validate_selective_change(current, proposed, schema=3)
+
+    def test_crm_preflight_dispatches_schema_four(self):
+        with patch.object(hooks.os, 'geteuid', return_value=0), \
+                patch.object(hooks.sys, 'argv', ['hooks', 'selective-crm-preflight', 'candidate']), \
+                patch.object(hooks, 'selective_preflight') as preflight:
+            hooks.main()
+        preflight.assert_called_once_with('candidate', schema=4)
 
     def test_public_smoke_uses_accepted_healthcheck_agent(self):
         from unittest.mock import MagicMock

@@ -124,6 +124,180 @@ class SelectiveProductionGates(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'immutable image and healthcheck'):
             module.verify_baseline(document)
 
+    def crm_only_evidence(self):
+        request = {key: self.request[key] for key in ('release_sha', 'crm')}
+        request['schema_version'] = 4
+        baseline = {name: 'sha256:' + 'a' * 64 for name in module.selective.SERVICES}
+        images = dict(baseline)
+        for name in module.CRM_TARGETS:
+            images[name] = 'sha256:' + 'b' * 64
+        infra = {name: 'sha256:' + 'c' * 64 for name in module.INFRASTRUCTURE}
+        candidate = {'images': images, 'baseline_images': baseline, 'infrastructure_images': infra,
+                     'release_manifest_sha256': module.canonical_hash(request)}
+        self.candidate_path.write_text(json.dumps(candidate, sort_keys=True))
+        receipt = dict(self.receipt, release_manifest_sha256=module.canonical_hash(request),
+                       candidate_manifest_sha256=hashlib.sha256(self.candidate_path.read_bytes()).hexdigest(),
+                       runtime_probe='passed', baseline_images=baseline, candidate_images=images,
+                       infrastructure_images=infra)
+        return request, candidate, receipt
+
+    def test_crm_only_staging_requires_attested_baseline_and_runtime(self):
+        request, candidate, receipt = self.crm_only_evidence()
+        reference = module.selective.immutable_references(request)['crm']
+        inspect = lambda ref: 'sha256:' + 'b' * 64
+        metadata = lambda ref: {
+            'org.opencontainers.image.source': module.selective.SOURCE_REPOSITORIES['crm'],
+            'org.opencontainers.image.revision': request['crm']['source_sha'],
+            'io.crcn.component.revision': request['crm']['source_sha']}
+        def verify():
+            return module.verify_staging(request, receipt, candidate, self.candidate_path, inspect, metadata)
+        self.assertEqual(verify(), module.canonical_hash(request))
+        self.assertEqual(reference, module.selective.REPOSITORIES['crm'] + '@' + request['crm']['digest'])
+        for key in ('baseline_images', 'candidate_images', 'infrastructure_images', 'runtime_probe',
+                    'contract_qa_passed', 'rollback_rehearsed', 'stopped'):
+            with self.subTest(key=key):
+                value = receipt.pop(key)
+                with self.assertRaises(ValueError):
+                    verify()
+                receipt[key] = value
+        with self.assertRaisesRegex(ValueError, 'provenance'):
+            module.verify_staging(request, receipt, candidate, self.candidate_path, inspect, lambda ref: {})
+
+    def test_crm_only_requires_matching_immutable_compose_and_running_images(self):
+        _, candidate, _ = self.crm_only_evidence()
+        expected = {**candidate['baseline_images'], **candidate['infrastructure_images']}
+        document = {'services': {name: {'image': 'example/' + name + '@' + image}
+                                 for name, image in expected.items()}}
+        names = (module.selective.SERVICES - module.CRM_TARGETS) | module.INFRASTRUCTURE
+        running = {name: (expected[name], 'd' * 64, 'timestamp') for name in names}
+        inspect = lambda ref: ref.split('@')[1]
+        verify = lambda: module.verify_unchanged_images(document, candidate, inspect, lambda: running)
+        snapshot = verify().copy()
+        name = 'evocrm_frontend'
+        running[name] = ('sha256:' + 'e' * 64, 'd' * 64, 'timestamp')
+        with self.assertRaisesRegex(ValueError, 'identity differ'):
+            verify()
+        running[name] = (expected[name], 'e' * 64, 'timestamp')
+        self.assertNotEqual(verify(), snapshot)
+        del running['redis']
+        with self.assertRaisesRegex(ValueError, 'Exact running'):
+            verify()
+        running['redis'] = (expected['redis'], 'd' * 64, 'timestamp')
+        document['services']['redis']['image'] = 'redis:latest'
+        verify_local = lambda: module.verify_unchanged_images(
+            document, candidate, lambda ref: expected['redis'] if ref == 'redis:latest' else inspect(ref),
+            lambda: running)
+        verify_local()
+        with self.assertRaisesRegex(ValueError, 'identity differ'):
+            module.verify_unchanged_images(document, candidate, lambda ref: 'sha256:' + 'e' * 64,
+                                          lambda: running)
+        document['services']['redis']['image'] = '${REDIS_IMAGE}'
+        with self.assertRaisesRegex(ValueError, 'Immutable production'):
+            verify()
+
+    def test_crm_only_compose_changes_only_crm_pair(self):
+        request, _, _ = self.crm_only_evidence()
+        services = {name: {'image': 'example/' + name + ':old'} for name in module.selective.SERVICES}
+        raw = yaml.safe_dump({'services': services})
+        result = yaml.safe_load(module.selective.crm_selective_compose(raw, request))['services']
+        for name in services:
+            expected = dict(services[name])
+            if name in module.CRM_TARGETS:
+                expected['image'] = module.selective.immutable_references(request)['crm']
+            self.assertEqual(result[name], expected)
+
+    def test_rollback_requires_staged_and_running_crm_baseline(self):
+        _, candidate, _ = self.crm_only_evidence()
+        expected = candidate['baseline_images']['evocrm_crm']
+        document = {'services': {name: {'image': 'example/app@' + expected} for name in module.CRM_TARGETS}}
+        running = {name: (expected, 'd' * 64, 'timestamp') for name in module.CRM_TARGETS}
+        inspect_running = lambda include_targets: running
+        inspect_image = lambda ref: ref.split('@')[1]
+        verify = lambda: module.verify_rollback_images(document, candidate, inspect_image, inspect_running)
+        self.assertEqual(set(verify()), module.CRM_TARGETS)
+        running['evocrm_crm_sidekiq'] = ('sha256:' + 'e' * 64, 'd' * 64, 'timestamp')
+        with self.assertRaisesRegex(ValueError, 'rollback image identity differ'):
+            verify()
+        running['evocrm_crm_sidekiq'] = (expected, 'd' * 64, 'timestamp')
+        candidate['baseline_images']['evocrm_crm'] = 'sha256:' + 'f' * 64
+        with self.assertRaisesRegex(ValueError, 'rollback image identity differ'):
+            verify()
+
+    def test_drained_targets_require_same_container_and_start_time(self):
+        _, candidate, _ = self.crm_only_evidence()
+        expected = candidate['baseline_images']['evocrm_crm']
+        document = {'services': {name: {'image': 'example/app@' + expected} for name in module.CRM_TARGETS}}
+        running = {name: (expected, 'd' * 64, 'original-start') for name in module.CRM_TARGETS}
+        inspect_image = lambda ref: ref.split('@')[1]
+        inspect_running = lambda include_targets: running
+        snapshot = module.verify_rollback_images(document, candidate, inspect_image, inspect_running)
+        verify = lambda: module.verify_drained_targets(document, candidate, snapshot, inspect_image, inspect_running)
+        verify()
+        running['evocrm_crm_sidekiq'] = (expected, 'd' * 64, 'restarted')
+        with self.assertRaises(module.adapter.ReconciliationRequired):
+            verify()
+        running['evocrm_crm_sidekiq'] = (expected, 'e' * 64, 'original-start')
+        with self.assertRaises(module.adapter.ReconciliationRequired):
+            verify()
+        del running['evocrm_crm_sidekiq']
+        with self.assertRaises(module.adapter.ReconciliationRequired):
+            verify()
+
+    def test_drain_and_quiet_check_failures_require_reconciliation(self):
+        for hook in ('selective_drain_command', 'selective_crm_quiet_check_command'):
+            with self.subTest(hook=hook), patch.object(module, 'run_hook', side_effect=TimeoutError) as command:
+                with self.assertRaises(module.adapter.ReconciliationRequired):
+                    module.run_crm_drain_hook({}, hook, None)
+                command.assert_called_once_with({}, hook, None)
+        with patch.object(module, 'run_hook') as command:
+            module.run_crm_drain_hook({}, 'selective_crm_quiet_check_command', None)
+            command.assert_called_once_with({}, 'selective_crm_quiet_check_command', None)
+
+    def test_preflight_failure_is_retryable_before_drain(self):
+        root = Path(self.temp.name)
+        token = root / 'token'
+        token.write_text('synthetic')
+        token.chmod(0o600)
+        services = {name: {'image': 'ghcr.io/murilloimparavel/app@sha256:' + 'a' * 64,
+                           'healthcheck': {'test': ['CMD', 'true']}}
+                    for name in module.adapter.REQUIRED | module.selective.SERVICES}
+        services.update({name: {'image': 'example/' + name} for name in module.INFRASTRUCTURE})
+        raw = yaml.safe_dump({'services': services})
+        original_stat = Path.stat
+        def private_stat(path, *args, **kwargs):
+            result = original_stat(path, *args, **kwargs)
+            if path == token:
+                from types import SimpleNamespace
+                return SimpleNamespace(st_uid=0, st_mode=result.st_mode)
+            return result
+        config = {'enabled': True, 'baseline_approved': True, 'selective_enabled': True,
+                  'coolify_token_file': str(token), 'coolify_url': 'https://example.invalid'}
+        with patch.object(module, 'ROOT', root), patch.object(module, 'STAGING', root), \
+             patch.object(module, 'require_current_main'), patch.object(module, 'verify_backup'), \
+             patch.object(module, 'verify_staging'), patch.object(module, 'read_private_json', return_value={}), \
+             patch.object(module.adapter, 'Coolify') as coolify, patch.object(Path, 'stat', private_stat), \
+             patch.object(module, 'run_hook', side_effect=ValueError('preflight failed')) as hook:
+            coolify.return_value.current.return_value = raw
+            with self.assertRaisesRegex(ValueError, 'preflight failed'):
+                module.execute(self.request, config)
+            self.assertEqual(hook.call_count, 1)
+        state = json.loads((root / 'selective-deployment-state.json').read_text())
+        self.assertEqual(state['phase'], 'failed-preflight')
+
+    def test_running_images_rejects_replicas_and_stopped_containers(self):
+        name = 'evocrm_frontend'
+        container = {'Id': 'd' * 64, 'Image': 'sha256:' + 'a' * 64,
+                     'Config': {'Labels': {'com.docker.compose.project': module.SERVICE_RESOURCE,
+                                            'com.docker.compose.service': name,
+                                            'com.docker.compose.oneoff': 'False',
+                                            'com.docker.compose.container-number': '1'}},
+                     'State': {'Running': True, 'StartedAt': 'timestamp'}}
+        for containers in ([container, container], [dict(container, State={'Running': False})]):
+            with self.subTest(containers=containers), patch.object(
+                    module.subprocess, 'check_output', side_effect=['abc', json.dumps(containers)]):
+                with self.assertRaisesRegex(ValueError, 'Ambiguous or stopped'):
+                    module.running_images()
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate the selective release manifest without executing it."""
+"""Validate fixed release manifests without executing them."""
 import json
 import datetime as dt
 import hashlib
@@ -12,6 +12,10 @@ DIGEST = re.compile(r'sha256:[0-9a-f]{64}\Z')
 SERVICES = frozenset(('evocrm_auth', 'evocrm_auth_sidekiq', 'evocrm_crm',
                       'evocrm_crm_sidekiq', 'evocrm_core', 'evocrm_processor',
                       'evocrm_bot_runtime', 'evocrm_frontend', 'evocrm_gateway'))
+CRM_TARGETS = frozenset(('evocrm_crm', 'evocrm_crm_sidekiq'))
+COMPONENTS = {2: ('crm', 'frontend'),
+              3: ('crm', 'frontend', 'processor', 'runtime'),
+              4: ('crm',)}
 REPOSITORIES = {'crm': 'ghcr.io/murilloimparavel/crcn-release-crm',
                 'frontend': 'ghcr.io/murilloimparavel/crcn-release-frontend',
                 'processor': 'ghcr.io/murilloimparavel/crcn-release-processor',
@@ -38,9 +42,9 @@ def parse(raw):
 
 
 def validate(request):
-    if not isinstance(request, dict) or type(request.get('schema_version')) is not int or request['schema_version'] not in (2, 3):
+    if not isinstance(request, dict) or type(request.get('schema_version')) is not int or request['schema_version'] not in COMPONENTS:
         raise ValueError('Unsupported schema')
-    components = ('crm', 'frontend') if request['schema_version'] == 2 else ('crm', 'frontend', 'processor', 'runtime')
+    components = COMPONENTS[request['schema_version']]
     if set(request) != {'schema_version', 'release_sha', *components}:
         raise ValueError('Unexpected release manifest')
     if not isinstance(request['release_sha'], str) or not SHA.fullmatch(request['release_sha']):
@@ -69,7 +73,8 @@ def staging_candidate(request, baseline, candidate_ids):
         raise ValueError('Full local image IDs required')
     images = dict(baseline)
     images['evocrm_crm'] = images['evocrm_crm_sidekiq'] = candidate_ids['crm']
-    images['evocrm_frontend'] = candidate_ids['frontend']
+    if 'frontend' in candidate_ids:
+        images['evocrm_frontend'] = candidate_ids['frontend']
     if request['schema_version'] == 3:
         images['evocrm_processor'] = candidate_ids['processor']
         images['evocrm_bot_runtime'] = candidate_ids['runtime']
@@ -101,10 +106,12 @@ def immutable_references(request):
     """Construct fixed repository references, never accepting caller-supplied paths."""
     validate(request)
     return {name: REPOSITORIES[name] + '@' + request[name]['digest']
-            for name in (('crm', 'frontend') if request['schema_version'] == 2 else ('crm', 'frontend', 'processor', 'runtime'))}
+            for name in COMPONENTS[request['schema_version']]}
 
 
 def target_images(request):
+    if request.get('schema_version') not in (2, 3):
+        raise ValueError('Production supports only schema 2 or 3')
     refs = immutable_references(request)
     targets = {'evocrm_crm': refs['crm'], 'evocrm_crm_sidekiq': refs['crm'],
                'evocrm_frontend': refs['frontend']}
@@ -114,8 +121,19 @@ def target_images(request):
 
 
 def selective_compose(raw, request):
-    """Change only the images in the validated manifest's service set."""
-    targets = target_images(request)
+    """Change only the images in the validated release target set."""
+    return _compose_with_images(raw, target_images(request))
+
+
+def crm_selective_compose(raw, request):
+    """Change only CRM web and worker images for a schema 4 release."""
+    if request.get('schema_version') != 4:
+        raise ValueError('CRM-only production supports only schema 4')
+    reference = immutable_references(request)['crm']
+    return _compose_with_images(raw, {name: reference for name in CRM_TARGETS})
+
+
+def _compose_with_images(raw, targets):
     document = yaml.safe_load(raw)
     if not isinstance(document, dict) or not isinstance(document.get('services'), dict):
         raise ValueError('Invalid production Compose')
