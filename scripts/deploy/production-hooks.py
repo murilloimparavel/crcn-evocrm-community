@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 import urllib.request
 import yaml
 
@@ -76,8 +77,29 @@ def selective_resume():
     for name in SELECTIVE_WORKERS:
         status = subprocess.check_output(worker_command(name, "puts(p['quiet'].to_s)"), text=True, timeout=45).strip()
         if status == 'true':
+            restart_started = time.time()
             run(['docker', 'restart', name + '-' + RESOURCE], 120)
-        run(worker_command(name, "abort 'worker still quiet' if p['quiet'].to_s=='true'"), 45)
+            wait_for_restarted_worker(name, restart_started)
+        else:
+            run(worker_command(name, "abort 'worker still quiet' if p['quiet'].to_s=='true'"), 45)
+
+
+def wait_for_restarted_worker(name, restart_started):
+    deadline = time.monotonic() + 120
+    ruby = ("abort 'worker not resumed' unless p['started_at'].to_f >= " + str(restart_started)
+            + " && p['quiet'].to_s == 'false'")
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError('CRM worker did not resume before timeout')
+        try:
+            result = subprocess.run(worker_command(name, ruby), stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL, timeout=min(10, remaining))
+            if result.returncode == 0:
+                return
+        except subprocess.TimeoutExpired:
+            pass
+        time.sleep(min(2, max(0, deadline - time.monotonic())))
 
 
 def selective_crm_quiet_check():

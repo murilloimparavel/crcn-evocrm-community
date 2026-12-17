@@ -18,6 +18,8 @@ ROOT = Path('/data/evocrm-deploy-executor')
 STAGING = Path('/data/evocrm-staging')
 TARGETS = frozenset(('evocrm_crm', 'evocrm_crm_sidekiq', 'evocrm_frontend'))
 CRM_TARGETS = frozenset(('evocrm_crm', 'evocrm_crm_sidekiq'))
+CRM_CANDIDATE_SHA = 'acae4d77bdc7700a9316cc8c85c838cb46419b1e'
+CRM_BASE_SHA = '82a68ff04442a738f7440797436ab1fb32780781'
 INFRASTRUCTURE = frozenset(('postgres', 'redis'))
 SERVICE_RESOURCE = 'tzbydmxtjuilf4xq2gow9gcs'
 
@@ -102,6 +104,25 @@ def verify_rollback_images(document, candidate, inspect_image=image_id, inspect_
             raise ValueError('Production and staged rollback image identity differ: ' + name)
         targets[name] = running[name]
     return targets
+
+
+def verify_crm_base_revision(document, approved_sha, inspect_metadata=image_metadata):
+    if not isinstance(approved_sha, str) or not selective.SHA.fullmatch(approved_sha):
+        raise ValueError('Approved full CRM base revision is required')
+    for name in sorted(CRM_TARGETS):
+        reference = document['services'][name]['image']
+        labels = inspect_metadata(reference)
+        if (not isinstance(labels, dict) or
+                labels.get('org.opencontainers.image.revision') != approved_sha or
+                labels.get('org.opencontainers.image.source', selective.SOURCE_REPOSITORIES['crm']) !=
+                selective.SOURCE_REPOSITORIES['crm'] or
+                labels.get('io.crcn.component.revision', approved_sha) != approved_sha):
+            raise ValueError('Production CRM base provenance differs from approval: ' + name)
+
+
+def verify_crm_candidate_policy(request, config):
+    if request['crm']['source_sha'] != CRM_CANDIDATE_SHA or config.get('selective_crm_base_sha') != CRM_BASE_SHA:
+        raise ValueError('CRM candidate and base must match the reviewed candidate policy')
 
 
 def verify_drained_targets(document, candidate, snapshot, inspect_image=image_id,
@@ -293,6 +314,8 @@ def execute(request, config, inspect_image=image_id):
         raise ValueError('Unsupported production schema')
     if request['schema_version'] == 3 and config.get('selective_v3_enabled') is not True:
         raise ValueError('Four-component selective production is not approved')
+    if request['schema_version'] == 4:
+        verify_crm_candidate_policy(request, config)
     if config.get('enabled') is not True or config.get('baseline_approved') is not True or config.get('selective_enabled') is not True:
         raise ValueError('Selective production activation and baseline are not approved')
     require_current_main(config, request)
@@ -317,15 +340,16 @@ def execute(request, config, inspect_image=image_id):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise ValueError('Another deployment owns the resource lock') from None
-        if state_path.exists() and read_private_json(state_path).get('phase') not in ('healthy', 'idle', 'failed-preflight'):
+        if state_path.exists() and read_private_json(state_path).get('phase') not in ('healthy', 'idle', 'failed-preflight', 'rolled-back'):
             raise ValueError('Previous selective deployment requires reconciliation')
         raw = client.current()
         previous = __import__('yaml').safe_load(raw)
-        targets = CRM_TARGETS if request['schema_version'] == 4 else TARGETS
+        targets = CRM_TARGETS if request['schema_version'] == 4 else frozenset(selective.target_images(request))
         verify_baseline(previous, targets)
         if request['schema_version'] == 4:
             production_snapshot = verify_unchanged_images(previous, candidate, inspect_image=inspect_image)
             rollback_snapshot = verify_rollback_images(previous, candidate, inspect_image=inspect_image)
+            verify_crm_base_revision(previous, config.get('selective_crm_base_sha'))
             candidate_raw = selective.crm_selective_compose(raw, request)
         else:
             candidate_raw = selective.selective_compose(raw, request)
@@ -344,6 +368,23 @@ def execute(request, config, inspect_image=image_id):
             if client.current() != raw:
                 raise ValueError('Production Compose changed during selective preflight')
             check_unchanged_containers()
+        worker_start_attempted = False
+        def before_application(name):
+            nonlocal worker_start_attempted
+            if name != 'evocrm_crm_sidekiq':
+                return
+            try:
+                check_unchanged_containers()
+                run_crm_drain_hook(config, 'selective_crm_quiet_check_command', log)
+                current = running_images(include_targets=True)
+                if current.get(name) != rollback_snapshot[name]:
+                    raise ValueError('CRM worker changed before promotion')
+                worker_start_attempted = True
+            except Exception as error:
+                raise adapter.ReconciliationRequired('CRM worker quiet state requires reconciliation') from error
+        def before_rollback():
+            if worker_start_attempted:
+                raise adapter.ReconciliationRequired('New CRM worker may be consuming jobs; reconcile before rollback')
         previous_compose = ROOT / 'selective-previous-compose.private.yml'
         previous_compose.write_text(raw)
         os.chmod(previous_compose, 0o600)
@@ -352,6 +393,7 @@ def execute(request, config, inspect_image=image_id):
         with (ROOT / 'selective-production.private.log').open('a') as log:
             main_verification = lambda: require_current_main(config, request)
             drain_attempted = False
+            recovered = False
             try:
                 write_state(state_path, request['release_sha'], 'staging-evidence-verified')
                 main_verification()
@@ -378,8 +420,28 @@ def execute(request, config, inspect_image=image_id):
                 write_state(state_path, request['release_sha'], 'promoting')
                 def smoke():
                     run_hook(config, 'smoke_command', log, request['release_sha'])
+                health = adapter.DockerHealth(resource=SERVICE_RESOURCE)
                 try:
-                    adapter._promote(client, release, adapter.DockerHealth(resource=SERVICE_RESOURCE), smoke, state_dir)
+                    if request['schema_version'] == 4:
+                        adapter._promote(client, release, health, smoke, state_dir,
+                                         before_application=before_application, before_rollback=before_rollback,
+                                         before_rollback_application=before_application)
+                    else:
+                        adapter._promote(client, release, health, smoke, state_dir)
+                except adapter.ReconciliationRequired:
+                    raise
+                except adapter.DeploymentError as error:
+                    try:
+                        if client.current() != raw:
+                            raise ValueError('Previous Compose was not restored')
+                        health.wait({name: previous['services'][name]['image'] for name in targets})
+                        if request['schema_version'] == 4:
+                            verify_rollback_images(previous, candidate, inspect_image=inspect_image)
+                            check_unchanged_containers()
+                    except Exception as recovery_error:
+                        raise adapter.ReconciliationRequired('Promotion recovery could not be verified') from recovery_error
+                    recovered = True
+                    raise error
                 finally:
                     if request['schema_version'] == 4:
                         try:
@@ -387,7 +449,6 @@ def execute(request, config, inspect_image=image_id):
                         except Exception as error:
                             raise adapter.ReconciliationRequired(
                                 'Non-target containers changed during promotion or rollback') from error
-                write_state(state_path, request['release_sha'], 'healthy')
             except adapter.ReconciliationRequired:
                 drain_attempted = False
                 write_state(state_path, request['release_sha'], 'reconciliation-required')
@@ -406,11 +467,15 @@ def execute(request, config, inspect_image=image_id):
             finally:
                 if drain_attempted:
                     try:
+                        write_state(state_path, request['release_sha'], 'resuming')
                         run_hook(config, 'selective_resume_command', log)
                         check_unchanged_containers()
+                        if recovered:
+                            write_state(state_path, request['release_sha'], 'rolled-back')
                     except Exception:
                         write_state(state_path, request['release_sha'], 'reconciliation-required')
                         raise
+            write_state(state_path, request['release_sha'], 'healthy')
 
 
 def main():
@@ -423,7 +488,7 @@ def main():
     request = selective.parse(raw)
     config = executor.read_private(ROOT / 'config.json')
     execute(request, config)
-    targets = CRM_TARGETS if request['schema_version'] == 4 else TARGETS
+    targets = CRM_TARGETS if request['schema_version'] == 4 else frozenset(selective.target_images(request))
     print(json.dumps({'release_sha': request['release_sha'], 'result': 'healthy',
                       'services': sorted(targets)}, sort_keys=True))
 

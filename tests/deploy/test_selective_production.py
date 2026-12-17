@@ -223,6 +223,35 @@ class SelectiveProductionGates(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'rollback image identity differ'):
             verify()
 
+    def test_crm_candidate_and_base_match_reviewed_policy(self):
+        import runpy
+        policy = runpy.run_path(str(path.parents[2] / '.github/scripts/crm-candidate-policy.py'))
+        self.assertEqual(module.CRM_CANDIDATE_SHA, policy['CANDIDATE'])
+        self.assertEqual(module.CRM_BASE_SHA, policy['BASE'])
+        request = {'crm': {'source_sha': module.CRM_CANDIDATE_SHA}}
+        config = {'selective_crm_base_sha': module.CRM_BASE_SHA}
+        module.verify_crm_candidate_policy(request, config)
+        for candidate, base in (('a' * 40, module.CRM_BASE_SHA),
+                                (module.CRM_CANDIDATE_SHA, 'b' * 40),
+                                (module.CRM_CANDIDATE_SHA, None)):
+            with self.subTest(candidate=candidate, base=base), self.assertRaisesRegex(ValueError, 'reviewed candidate policy'):
+                module.verify_crm_candidate_policy({'crm': {'source_sha': candidate}},
+                                                   {'selective_crm_base_sha': base})
+
+    def test_crm_base_revision_requires_approved_provenance_for_both_targets(self):
+        approved = 'a' * 40
+        document = {'services': {name: {'image': name} for name in module.CRM_TARGETS}}
+        labels = {'org.opencontainers.image.source': module.selective.SOURCE_REPOSITORIES['crm'],
+                  'org.opencontainers.image.revision': approved, 'io.crcn.component.revision': approved}
+        module.verify_crm_base_revision(document, approved, lambda ref: labels)
+        for invalid in (None, '82a68ff', 'main'):
+            with self.subTest(approved=invalid), self.assertRaisesRegex(ValueError, 'full CRM base'):
+                module.verify_crm_base_revision(document, invalid, lambda ref: labels)
+        def mismatch(ref):
+            return dict(labels, **{'io.crcn.component.revision': 'b' * 40}) if ref == 'evocrm_crm_sidekiq' else labels
+        with self.assertRaisesRegex(ValueError, 'provenance differs'):
+            module.verify_crm_base_revision(document, approved, mismatch)
+
     def test_drained_targets_require_same_container_and_start_time(self):
         _, candidate, _ = self.crm_only_evidence()
         expected = candidate['baseline_images']['evocrm_crm']
@@ -283,6 +312,58 @@ class SelectiveProductionGates(unittest.TestCase):
             self.assertEqual(hook.call_count, 1)
         state = json.loads((root / 'selective-deployment-state.json').read_text())
         self.assertEqual(state['phase'], 'failed-preflight')
+
+    def test_healthy_is_recorded_only_after_resume(self):
+        original_stat = Path.stat
+        for outcome, expected_phase in (('success', 'healthy'), ('failure', 'reconciliation-required'),
+                                        ('crash', 'resuming'), ('rollback', 'rolled-back'),
+                                        ('unverified', 'reconciliation-required')):
+            with self.subTest(outcome=outcome):
+                root = Path(self.temp.name) / outcome
+                root.mkdir()
+                token = root / 'token'
+                token.write_text('synthetic')
+                token.chmod(0o600)
+                state_path = root / 'selective-deployment-state.json'
+                def private_stat(path, *args, **kwargs):
+                    result = original_stat(path, *args, **kwargs)
+                    if path == token:
+                        from types import SimpleNamespace
+                        return SimpleNamespace(st_uid=0, st_mode=result.st_mode)
+                    return result
+                def hook(config, name, log, *args):
+                    if name == 'selective_resume_command':
+                        self.assertEqual(json.loads(state_path.read_text())['phase'], 'resuming')
+                        if outcome == 'failure':
+                            raise ValueError('resume failed')
+                        if outcome == 'crash':
+                            raise KeyboardInterrupt()
+                def promote(*args, **kwargs):
+                    if outcome in ('rollback', 'unverified'):
+                        if outcome == 'unverified':
+                            coolify.return_value.current.return_value = raw + '\n# drift'
+                        raise module.adapter.DeploymentError('promotion failed')
+                config = {'enabled': True, 'baseline_approved': True, 'selective_enabled': True,
+                          'coolify_token_file': str(token), 'coolify_url': 'https://example.invalid'}
+                raw = yaml.safe_dump({'services': {name: {'image': 'example/app'}
+                                                  for name in module.selective.SERVICES}})
+                with patch.object(module, 'ROOT', root), patch.object(module, 'STAGING', root), \
+                     patch.object(module, 'require_current_main'), patch.object(module, 'verify_backup'), \
+                     patch.object(module, 'verify_staging'), patch.object(module, 'verify_baseline'), \
+                     patch.object(module, 'read_private_json', return_value={}), \
+                     patch.object(module.adapter, 'Coolify') as coolify, \
+                     patch.object(module.adapter, '_promote', side_effect=promote), \
+                     patch.object(module.adapter, 'DockerHealth'), \
+                     patch.object(Path, 'stat', private_stat), patch.object(module, 'run_hook', side_effect=hook):
+                    coolify.return_value.current.return_value = raw
+                    if outcome == 'success':
+                        module.execute(self.request, config)
+                    else:
+                        error = (ValueError if outcome == 'failure' else KeyboardInterrupt if outcome == 'crash'
+                                 else module.adapter.DeploymentError)
+                        with self.assertRaises(error):
+                            module.execute(self.request, config)
+                self.assertEqual(json.loads(state_path.read_text())['phase'], expected_phase)
 
     def test_running_images_rejects_replicas_and_stopped_containers(self):
         name = 'evocrm_frontend'

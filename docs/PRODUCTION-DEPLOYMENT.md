@@ -74,6 +74,19 @@ externa verificada nas últimas 24 horas. A configuração do host também exige
 `enabled`, `baseline_approved` e `selective_enabled`. Um ciclo aprovado em
 staging deve corresponder ao mesmo manifesto de produção.
 
+Para o schema 4, configure `selective_crm_preflight_command`,
+`selective_drain_command`, `selective_crm_quiet_check_command`,
+`selective_resume_command` e `smoke_command` na configuração privada do
+executor. O campo `selective_crm_base_sha` deve conter
+`82a68ff04442a738f7440797436ab1fb32780781`, a base da política revisada em
+`.github/scripts/crm-candidate-policy.py`. O executor aceita apenas o candidato
+`acae4d77bdc7700a9316cc8c85c838cb46419b1e` sobre essa base. A revisão OCI
+de ambos os containers de produção deve corresponder à base aprovada.
+
+Se o worker novo puder ter iniciado e a promoção falhar, o executor exige
+reconciliação antes de substituir o worker. Confira o estado dos jobs e dos
+containers antes de retomar a operação.
+
 Com os controles ativos, execute o workflow na `main`, informe o ID do ciclo
 aprovado e confirme `deploy`. Se houver timeout ou resultado incerto, reconcilie
 o estado registrado no host antes de repetir a operação. A recuperação automática

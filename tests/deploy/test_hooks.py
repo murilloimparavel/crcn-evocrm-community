@@ -59,6 +59,34 @@ class ProductionHooks(unittest.TestCase):
         self.assertEqual(run.call_count, 1)
         self.assertIn('evocrm_crm_sidekiq-' + hooks.RESOURCE, run.call_args.args[0])
 
+    def test_selective_resume_waits_for_fresh_worker_after_restart(self):
+        with patch.object(hooks.subprocess, 'check_output', return_value='true\n'), \
+                patch.object(hooks, 'run') as run, patch.object(hooks.time, 'time', return_value=123.0), \
+                patch.object(hooks, 'wait_for_restarted_worker') as wait:
+            hooks.selective_resume()
+        run.assert_called_once_with(['docker', 'restart', 'evocrm_crm_sidekiq-' + hooks.RESOURCE], 120)
+        wait.assert_called_once_with('evocrm_crm_sidekiq', 123.0)
+
+    def test_restarted_worker_wait_retries_until_fresh_and_active(self):
+        import subprocess
+        results = [subprocess.CompletedProcess([], 1), subprocess.CompletedProcess([], 0)]
+        with patch.object(hooks.subprocess, 'run', side_effect=results) as run, \
+                patch.object(hooks.time, 'sleep') as sleep:
+            hooks.wait_for_restarted_worker('evocrm_crm_sidekiq', 123.0)
+        self.assertEqual(run.call_count, 2)
+        sleep.assert_called_once_with(2)
+        ruby = run.call_args.args[0][-1]
+        self.assertIn("p['started_at'].to_f >= 123.0", ruby)
+        self.assertIn("p['quiet'].to_s == 'false'", ruby)
+
+    def test_restarted_worker_wait_times_out(self):
+        import subprocess
+        with patch.object(hooks.subprocess, 'run', return_value=subprocess.CompletedProcess([], 1)), \
+                patch.object(hooks.time, 'monotonic', side_effect=[0, 0, 121, 121]), \
+                patch.object(hooks.time, 'sleep'):
+            with self.assertRaisesRegex(RuntimeError, 'before timeout'):
+                hooks.wait_for_restarted_worker('evocrm_crm_sidekiq', 123.0)
+
     def test_crm_quiet_check_requires_local_worker_quiet_and_idle(self):
         with patch.object(hooks, 'run') as run:
             hooks.selective_crm_quiet_check()
