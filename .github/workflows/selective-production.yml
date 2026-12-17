@@ -8,7 +8,7 @@ on:
         required: true
         type: string
       confirm_production:
-        description: Type deploy to promote CRM, Sidekiq and frontend
+        description: Type deploy to promote CRM, Sidekiq, frontend, Processor and Runtime
         required: true
         type: string
 
@@ -57,6 +57,8 @@ jobs:
           set -euo pipefail
           gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --name candidate-crm --dir candidate
           gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --name candidate-frontend --dir candidate
+          gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --name candidate-processor --dir candidate
+          gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --name candidate-runtime --dir candidate
           python3 -m pip install PyYAML==6.0.3
       - name: Bind candidate to the main gitlinks
         id: manifest
@@ -67,6 +69,9 @@ jobs:
           python3 scripts/deploy/selective-artifact-request.py candidate "$RELEASE_SHA" > manifest.json
           test "$(jq -r '.crm.source_sha' manifest.json)" = "$(git rev-parse HEAD:evo-ai-crm-community)"
           test "$(jq -r '.frontend.source_sha' manifest.json)" = "$(git rev-parse HEAD:sofia-central-frontend)"
+          test "$(jq -r '.schema_version' manifest.json)" = 3
+          test "$(jq -r '.processor.source_sha' manifest.json)" = "$(git rev-parse HEAD:evo-ai-processor-community)"
+          test "$(jq -r '.runtime.source_sha' manifest.json)" = "$(git rev-parse HEAD:evo-bot-runtime)"
           echo "value=$(jq -c . manifest.json)" >> "$GITHUB_OUTPUT"
 
   promote:
@@ -97,6 +102,6 @@ jobs:
           ssh -T -p "${DEPLOY_PORT:-22}" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes \
             -o UserKnownHostsFile="$RUNNER_TEMP/evocrm-ssh/known_hosts" -i "$RUNNER_TEMP/evocrm-ssh/key" \
             "evocrm-deploy@$DEPLOY_HOST" selective-promote < "$RUNNER_TEMP/evocrm-ssh/request.json" > "$RUNNER_TEMP/evocrm-ssh/receipt.json"
-          jq -e --arg sha "$RELEASE_SHA" '.release_sha == $sha and .result == "healthy" and (.services | sort == ["evocrm_crm", "evocrm_crm_sidekiq", "evocrm_frontend"])' \
+          jq -e --arg sha "$RELEASE_SHA" '.release_sha == $sha and .result == "healthy" and (.services | sort == ["evocrm_bot_runtime", "evocrm_crm", "evocrm_crm_sidekiq", "evocrm_frontend", "evocrm_processor"])' \
             "$RUNNER_TEMP/evocrm-ssh/receipt.json" >/dev/null
           echo "Selective production promotion verified for $RELEASE_SHA"
