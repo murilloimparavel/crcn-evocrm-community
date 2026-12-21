@@ -91,6 +91,52 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual(changed, {'evocrm_crm', 'evocrm_crm_sidekiq', 'evocrm_frontend'})
         self.assertEqual(candidate['evocrm_crm']['image'], module.REPOSITORIES['crm'] + '@' + self.request['crm']['digest'])
 
+    def test_crm_only_manifest_preserves_other_staging_images(self):
+        request = {'schema_version': 4, 'release_sha': self.request['release_sha'], 'crm': self.request['crm']}
+        self.assertEqual(module.validate(request), request)
+        self.assertEqual(module.immutable_references(request), {
+            'crm': module.REPOSITORIES['crm'] + '@' + request['crm']['digest']})
+        baseline = {name: 'sha256:' + 'c' * 64 for name in module.SERVICES}
+        ids = {'crm': 'sha256:' + 'd' * 64}
+        images = module.staging_candidate(request, baseline, ids)['images']
+        self.assertEqual(set(images), set(baseline))
+        for name in baseline:
+            self.assertEqual(images[name], ids['crm'] if name in module.CRM_TARGETS else baseline[name])
+        with self.assertRaises(ValueError):
+            module.staging_candidate(request, baseline, {**ids, 'frontend': ids['crm']})
+        with self.assertRaises(ValueError):
+            module.staging_candidate(request, baseline, {'crm': 'latest'})
+
+    def test_crm_only_manifest_rejects_extra_components_and_unpinned_values(self):
+        request = {'schema_version': 4, 'release_sha': self.request['release_sha'], 'crm': self.request['crm']}
+        for invalid in ({**request, 'frontend': self.request['frontend']},
+                        {**request, 'release_sha': 'main'},
+                        {**request, 'crm': {**request['crm'], 'digest': 'latest'}},
+                        {**request, 'crm': {**request['crm'], 'source_sha': 'main'}},
+                        {**request, 'crm': {**request['crm'], 'repository': 'other'}},
+                        {'schema_version': 4, 'release_sha': request['release_sha']}):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                module.validate(invalid)
+
+    def test_crm_only_compose_changes_only_fixed_targets(self):
+        import yaml
+        request = {'schema_version': 4, 'release_sha': self.request['release_sha'], 'crm': self.request['crm']}
+        services = {name: {'image': 'example/' + name + ':latest', 'restart': 'always'}
+                    for name in module.SERVICES}
+        raw = yaml.safe_dump({'services': services}, sort_keys=False)
+        candidate = yaml.safe_load(module.crm_selective_compose(raw, request))['services']
+        for name, original in services.items():
+            expected = ({**original, 'image': module.immutable_references(request)['crm']}
+                        if name in module.CRM_TARGETS else original)
+            self.assertEqual(candidate[name], expected)
+        with self.assertRaises(ValueError):
+            module.selective_compose(raw, request)
+        with self.assertRaises(ValueError):
+            module.crm_selective_compose(raw, self.request)
+        del services['evocrm_crm_sidekiq']
+        with self.assertRaises(ValueError):
+            module.crm_selective_compose(yaml.safe_dump({'services': services}), request)
+
     def test_evidence_gate_requires_matching_fresh_backup_and_staging(self):
         import datetime as dt
         import hashlib

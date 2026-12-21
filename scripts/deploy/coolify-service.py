@@ -187,11 +187,13 @@ APPLICATION_ORDER = ('evocrm_auth', 'evocrm_crm', 'evocrm_processor', 'evocrm_co
                      'evocrm_frontend', 'evocrm_gateway')
 
 
-def apply_images(client, images, changed, health):
+def apply_images(client, images, changed, health, before_application=None):
     if getattr(client, 'application_only', False) is True:
         client.discover_applications()
         for name in APPLICATION_ORDER:
             if name in changed:
+                if before_application is not None:
+                    before_application(name)
                 try:
                     client.start_application(name)
                     health.wait({name: images[name]})
@@ -204,7 +206,8 @@ def apply_images(client, images, changed, health):
     health.wait(images)
 
 
-def _promote(client, release, health, smoke, state_dir):
+def _promote(client, release, health, smoke, state_dir, before_application=None, before_rollback=None,
+             before_rollback_application=None):
     """Called only after external lock/backup/migration/evidence/approval gates.
 
     A failure in PATCH/deploy is ambiguous: it may have reached Coolify before
@@ -258,7 +261,10 @@ def _promote(client, release, health, smoke, state_dir):
         return
     try:
         client.set_compose(release['candidate_compose'])
-        apply_images(client, release['images'], changed, health)
+        if before_application is None:
+            apply_images(client, release['images'], changed, health)
+        else:
+            apply_images(client, release['images'], changed, health, before_application)
         smoke()
     except Exception as error:
         # Preserve concurrent operator edits rather than overwriting unknown state.
@@ -271,7 +277,12 @@ def _promote(client, release, health, smoke, state_dir):
             # rollback. Restore desired configuration and leave jobs for reconciliation.
             if isinstance(error, ReconciliationRequired):
                 raise error
-            apply_images(client, previous_images, changed, health)
+            if before_rollback is not None:
+                before_rollback()
+            if before_rollback_application is None:
+                apply_images(client, previous_images, changed, health)
+            else:
+                apply_images(client, previous_images, changed, health, before_rollback_application)
         except Exception:
             raise ReconciliationRequired('Promotion failed; application rollback needs operator attention') from None
         raise DeploymentError('Promotion failed; previous application images restored and verified') from None

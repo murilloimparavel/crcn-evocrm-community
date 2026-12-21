@@ -2,6 +2,7 @@ import importlib.util
 import json
 from pathlib import Path
 import sys
+import subprocess
 import tempfile
 import unittest
 
@@ -65,6 +66,31 @@ class ArtifactRequestTest(unittest.TestCase):
             self.write_artifacts(directory)
             with self.assertRaisesRegex(ValueError, 'Immutable image digest'):
                 module.build(directory, self.release_sha)
+
+    def test_schema_four_requires_only_crm_artifact(self):
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / 'crm.json').write_text(json.dumps(self.artifacts['crm']))
+            request = module.build(directory, self.release_sha, 4)
+            result = subprocess.run([sys.executable, str(path), directory, self.release_sha,
+                                     '--schema-version', '4'], check=True, capture_output=True, text=True)
+            self.assertEqual(json.loads(result.stdout), request)
+        self.assertEqual(request, {'schema_version': 4, 'release_sha': self.release_sha,
+                                   'crm': {'source_sha': self.artifacts['crm']['source_sha'],
+                                           'digest': self.artifacts['crm']['image'].split('@')[1]}})
+
+    def test_schema_four_rejects_invalid_crm_provenance_and_image(self):
+        for field, value, message in (
+            ('release_sha', 'f' * 40, 'does not belong'),
+            ('source_repository', 'https://github.com/untrusted/repo', 'Unexpected component source'),
+            ('source_sha', 'bad', 'Immutable image digest'),
+            ('image', 'sha256:' + '1' * 64, 'Immutable image digest'),
+            ('image', None, 'Immutable image digest'),
+        ):
+            with self.subTest(field=field, value=value), tempfile.TemporaryDirectory() as directory:
+                artifact = dict(self.artifacts['crm'], **{field: value})
+                (Path(directory) / 'crm.json').write_text(json.dumps(artifact))
+                with self.assertRaisesRegex(ValueError, message):
+                    module.build(directory, self.release_sha, 4)
 
 
 if __name__ == '__main__':

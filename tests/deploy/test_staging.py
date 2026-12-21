@@ -100,6 +100,8 @@ class StagingFailureCleanup(unittest.TestCase):
             def output(args, **kwargs):
                 if args[:3] == ['docker', 'network', 'inspect']:
                     return json.dumps(network).encode()
+                if 'label=com.docker.compose.oneoff=True' in args:
+                    return b''
                 return next(queries)
             with patch.object(staging, 'ROOT', root), patch.object(staging, 'COMPOSE', compose), \
                  patch.object(staging, 'command', side_effect=execute), \
@@ -141,7 +143,7 @@ class CleanupOwnership(unittest.TestCase):
     def test_stops_only_project_scoped_container_ids_and_verifies_empty(self):
         from unittest.mock import patch
         with patch.object(staging, 'command') as command, \
-             patch.object(staging.subprocess, 'check_output', side_effect=[b'abcdef123456\n', b'']) as output:
+             patch.object(staging.subprocess, 'check_output', side_effect=[b'abcdef123456\n', b'', b'', b'']) as output:
             staging.stop_stack(None)
             command.assert_called_once_with(['docker', 'stop', '--time', '30', 'abcdef123456'], None, 120)
             self.assertIn('label=com.docker.compose.project=' + staging.RESOURCE, output.call_args.args[0])
@@ -181,3 +183,158 @@ class NetworkRecovery(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         staging.staging_network()
                     run.assert_not_called()
+
+
+class CycleLock(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        from unittest.mock import patch
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name)
+        self.root_patch = patch.object(staging, 'ROOT', self.root)
+        self.root_patch.start()
+        self.addCleanup(self.root_patch.stop)
+
+    def test_inherited_exclusive_lock_is_retained(self):
+        import fcntl
+        with (self.root / 'cycle.lock').open('a') as owner:
+            fcntl.flock(owner, fcntl.LOCK_EX)
+            with staging.cycle_lock(owner.fileno()):
+                pass
+            with self.assertRaises(BlockingIOError):
+                with staging.cycle_lock():
+                    pass
+
+    def test_rejects_unlocked_or_wrong_inode(self):
+        with (self.root / 'cycle.lock').open('a') as unlocked, (self.root / 'other').open('a') as other:
+            with self.assertRaisesRegex(ValueError, 'not held'):
+                with staging.cycle_lock(unlocked.fileno()):
+                    pass
+            with self.assertRaisesRegex(ValueError, 'does not match'):
+                with staging.cycle_lock(other.fileno()):
+                    pass
+
+    def test_rejects_another_open_description_of_same_inode(self):
+        import fcntl
+        with (self.root / 'cycle.lock').open('a') as owner, (self.root / 'cycle.lock').open('a') as forged:
+            fcntl.flock(owner, fcntl.LOCK_EX)
+            with self.assertRaisesRegex(ValueError, 'another descriptor'):
+                with staging.cycle_lock(forged.fileno()):
+                    pass
+
+    def test_normal_lock_is_released_after_failure(self):
+        with self.assertRaisesRegex(RuntimeError, 'failure'):
+            with staging.cycle_lock():
+                raise RuntimeError('failure')
+        with staging.cycle_lock():
+            pass
+
+
+class ImageIdentityRehearsal(unittest.TestCase):
+    def test_verifies_running_image_id(self):
+        from unittest.mock import patch
+        with patch.object(staging, 'inspect_service', return_value={'Image': 'sha256:actual'}):
+            staging.verify_image_ids({'crm': 'sha256:actual'})
+            with self.assertRaisesRegex(RuntimeError, 'image ID mismatch'):
+                staging.verify_image_ids({'crm': 'sha256:other'})
+
+    def test_receipt_records_verified_images_and_restores_compose(self):
+        import json
+        import tempfile
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            baseline = {name: 'sha256:' + 'a' * 64 for name in staging.REQUIRED}
+            candidate = {name: 'sha256:' + 'b' * 64 for name in staging.REQUIRED}
+            infrastructure = {'postgres': 'sha256:' + 'c' * 64, 'redis': 'sha256:' + 'd' * 64}
+            services = {name: {'image': 'sha256:' + 'e' * 64, 'environment': {'STAGING_ONLY': 'yes'},
+                               'healthcheck': {'test': ['CMD', 'true']}}
+                        for name in (baseline | infrastructure)}
+            compose = root / 'compose.yml'
+            original = staging.yaml.safe_dump({'services': services})
+            compose.write_text(original)
+            (root / 'metadata.json').write_text(json.dumps({'service_uuid': staging.RESOURCE}))
+            manifest = root / 'candidate.json'
+            manifest.write_text(json.dumps({'images': candidate, 'baseline_images': baseline,
+                                            'infrastructure_images': infrastructure}))
+            def inspect(name):
+                service = staging.yaml.safe_load(compose.read_text())['services'][name]
+                self.assertEqual(service['environment'], {'STAGING_ONLY': 'yes'})
+                image = service['image']
+                return {'Image': image, 'Config': {'Image': image},
+                        'State': {'Running': True, 'Health': {'Status': 'healthy'}}}
+            with patch.object(staging, 'ROOT', root), patch.object(staging, 'COMPOSE', compose), \
+                 patch.object(staging, 'staging_network', return_value={'Name': staging.RESOURCE, 'Internal': True}), \
+                 patch.object(staging, 'stop_stack'), patch.object(staging, 'command'), \
+                 patch.object(staging, 'api_routes', return_value={'GET /api/v1/test'}), \
+                 patch.object(staging, 'inspect_service', side_effect=inspect), patch.object(staging.time, 'sleep'), \
+                 patch('sys.argv', ['staging-cycle.py', '--allow-local-candidate', '--candidate', str(manifest)]):
+                staging.main()
+            receipt = json.loads((root / 'cycle-result.json').read_text())
+            self.assertTrue(receipt['qa_passed'])
+            self.assertEqual(receipt['runtime_probe'], 'passed')
+            self.assertEqual(receipt['baseline_images'], baseline)
+            self.assertEqual(receipt['candidate_images'], candidate)
+            self.assertEqual(receipt['infrastructure_images'], infrastructure)
+            self.assertEqual(compose.read_text(), original)
+
+            def mismatched_inspect(name):
+                details = inspect(name)
+                if details['Image'] == candidate.get(name):
+                    details['Image'] = 'sha256:' + 'f' * 64
+                return details
+            with patch.object(staging, 'ROOT', root), patch.object(staging, 'COMPOSE', compose), \
+                 patch.object(staging, 'staging_network', return_value={'Name': staging.RESOURCE, 'Internal': True}), \
+                 patch.object(staging, 'stop_stack'), patch.object(staging, 'command'), \
+                 patch.object(staging, 'api_routes', return_value={'GET /api/v1/test'}), \
+                 patch.object(staging, 'inspect_service', side_effect=mismatched_inspect), \
+                 patch.object(staging.time, 'sleep'), \
+                 patch('sys.argv', ['staging-cycle.py', '--allow-local-candidate', '--candidate', str(manifest)]):
+                with self.assertRaisesRegex(RuntimeError, 'image ID mismatch'):
+                    staging.main()
+            failed = json.loads((root / 'cycle-result.json').read_text())
+            self.assertFalse(failed['qa_passed'])
+            self.assertTrue(failed['stopped'])
+            self.assertNotIn('candidate_images', failed)
+            self.assertEqual(compose.read_text(), original)
+
+
+class ProcessCleanup(unittest.TestCase):
+    def test_timeout_kills_child_that_ignores_term(self):
+        import os
+        import subprocess
+        import sys
+        import tempfile
+        import time
+        with tempfile.TemporaryDirectory() as directory:
+            pid_file = Path(directory) / 'child.pid'
+            child = ('import os, signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); '
+                     f'open({str(pid_file)!r}, "w").write(str(os.getpid())); time.sleep(30)')
+            parent = ('import subprocess, sys, time; '
+                      f'subprocess.Popen([sys.executable, "-c", {child!r}]); time.sleep(30)')
+            with self.assertRaises(subprocess.TimeoutExpired):
+                staging.command([sys.executable, '-c', parent], subprocess.DEVNULL, 1)
+            self.assertTrue(pid_file.exists())
+            pid = int(pid_file.read_text())
+            time.sleep(0.1)
+            status = subprocess.run(['ps', '-p', str(pid), '-o', 'stat='], capture_output=True, text=True)
+            self.assertTrue(not status.stdout.strip() or status.stdout.strip().startswith('Z'), status.stdout)
+
+    def test_removes_only_scoped_one_offs_and_checks_again(self):
+        from unittest.mock import patch
+        with patch.object(staging, 'command') as command, \
+             patch.object(staging.subprocess, 'check_output', side_effect=[
+                 b'abcdef123456\n', b'123456abcdef\n', b'', b'']) as output:
+            staging.stop_stack(None)
+            self.assertEqual(command.call_args_list[0].args[0], ['docker', 'stop', '--time', '30', 'abcdef123456'])
+            self.assertEqual(command.call_args_list[1].args[0], ['docker', 'rm', '123456abcdef'])
+            self.assertIn('label=com.docker.compose.project=' + staging.RESOURCE, output.call_args_list[1].args[0])
+            self.assertIn('label=com.docker.compose.oneoff=True', output.call_args_list[1].args[0])
+
+    def test_remaining_one_off_fails_cleanup(self):
+        from unittest.mock import patch
+        with patch.object(staging, 'command'), \
+             patch.object(staging.subprocess, 'check_output', side_effect=[b'', b'123456abcdef', b'123456abcdef']):
+            with self.assertRaisesRegex(RuntimeError, 'one-off containers remain'):
+                staging.stop_stack(None)

@@ -69,6 +69,11 @@ def main():
         environment['GIT_SSH_COMMAND'] = 'ssh -F ' + shlex.quote(str(ssh_config))
         subprocess.run(['git', '-c', 'protocol.file.allow=never', 'submodule', 'update',
                         '--init', '--depth', '1', '--', *modules], env=environment, check=True)
+        if os.environ.get('CHECKOUT_CRM_CANDIDATE') == '1':
+            if modules != ('evo-ai-crm-community',):
+                raise SystemExit('CRM candidate checkout requires the CRM module alone')
+            subprocess.run(['python3', '.github/scripts/crm-candidate-policy.py', 'checkout'],
+                           env=environment, check=True)
     print('Approved modules checked out; temporary private keys removed')
 
 
