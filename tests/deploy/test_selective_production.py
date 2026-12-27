@@ -114,6 +114,23 @@ class SelectiveProductionGates(unittest.TestCase):
                                               'selective_enabled': False})
         require_main.assert_not_called()
 
+    def test_compose_drift_stops_before_inspecting_or_mutating_containers(self):
+        refs = module.selective.target_images(self.four_component_request())
+        services = {name: {'image': ref} for name, ref in refs.items()}
+        for name in ('evocrm_crm', 'evocrm_crm_sidekiq'):
+            services[name]['image'] = 'ghcr.io/murilloimparavel/evo-ai-crm-community@sha256:' + '2' * 64
+        with self.assertRaisesRegex(ValueError, 'Compose differs'):
+            module.verify_current_release({'services': services}, {'phase': 'healthy', 'images': refs},
+                                          {}, lambda _: self.fail('unexpected inspection'))
+
+    def test_successful_receipt_records_the_complete_baseline(self):
+        path = Path(self.temp.name) / 'state.json'
+        refs = module.selective.target_images(self.four_component_request())
+        module.write_state(path, self.request['release_sha'], 'healthy', refs)
+        state = json.loads(path.read_text())
+        self.assertEqual(module.monitor.approved_images(state, {}), refs)
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+
     def test_baseline_requires_exact_rollback_image_and_healthcheck_for_targets(self):
         document = {'services': {name: {'image': 'ghcr.io/murilloimparavel/app@sha256:' + 'a' * 64,
                                          'healthcheck': {'test': ['CMD', 'true']}}

@@ -1,3 +1,5 @@
+> Registro histórico. O procedimento vigente para esta revisão está em [Governança e reconciliação](ENTREGA-1.md). O fluxo isolado de atualização do CRM foi retirado.
+
 # Repull seletivo de CRM e Sidekiq
 
 Este runbook descreve o fluxo em desenvolvimento. A implementação ainda não está pronta para produção; acompanhe o estado e as evidências em [CRM-REPULL-CHECKLIST.md](CRM-REPULL-CHECKLIST.md).

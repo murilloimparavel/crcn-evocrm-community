@@ -1,3 +1,5 @@
+> Registro histórico. O procedimento vigente para esta revisão está em [Governança e reconciliação](ENTREGA-1.md). O fluxo isolado de atualização do CRM foi retirado.
+
 # Checklist de repull seletivo do CRM
 
 Objetivo: implantar CRM e Sidekiq mantendo `latest` na configuração, com imagem aprovada por digest, backup verificável, smoke autenticado e rollback de aplicação.

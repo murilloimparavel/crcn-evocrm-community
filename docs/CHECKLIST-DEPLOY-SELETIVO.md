@@ -1,3 +1,5 @@
+> Registro histórico. O procedimento vigente para esta revisão está em [Governança e reconciliação](ENTREGA-1.md). O fluxo isolado de atualização do CRM foi retirado.
+
 # Checklist: deploy seletivo e monitoramento EvoCRM
 
 Histórico do plano amplo iniciado em 11/12/2026. Em 12/12/2026, o escopo inicial foi simplificado: automatizar build e ensaio efêmero de CRM + frontend somente no staging. Este checklist mais amplo ainda contém etapas futuras e evidências históricas; caixas antigas não significam que o novo workflow já passou no GitHub.
