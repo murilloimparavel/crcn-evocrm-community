@@ -27,6 +27,7 @@ def load_module(name, path):
     return module
 
 
+monitor = load_module('selective_status', HERE / 'selective-status.py')
 adapter = load_module('coolify_service', HERE / 'coolify-service.py')
 selective = load_module('selective_request', HERE / 'selective-request.py')
 executor = load_module('release_executor', HERE / 'release-executor.py')
@@ -135,6 +136,15 @@ def verify_baseline(document, targets=TARGETS):
             raise ValueError('Selective rollback baseline requires immutable image and healthcheck: ' + name)
 
 
+def verify_current_release(previous, state, config, inspect):
+    approved = monitor.approved_images(state, config)
+    for name, ref in approved.items():
+        if previous['services'][name].get('image') != ref:
+            raise ValueError('Compose differs from approved baseline for ' + name)
+    monitor.verify_live(approved, inspect)
+    return approved
+
+
 def run_hook(config, name, log, *arguments):
     command = config.get(name)
     if not isinstance(command, list) or not command or not all(isinstance(value, str) for value in command):
@@ -146,10 +156,13 @@ def run_hook(config, name, log, *arguments):
     subprocess.run(command + list(arguments), check=True, stdout=log, stderr=subprocess.STDOUT, timeout=600)
 
 
-def write_state(path, release_sha, phase):
+def write_state(path, release_sha, phase, images=None):
     temporary = path.with_suffix('.partial')
     with temporary.open('w') as stream:
-        json.dump({'release_sha': release_sha, 'phase': phase, 'at': time.time()}, stream)
+        record = {'release_sha': release_sha, 'phase': phase, 'at': time.time()}
+        if images is not None:
+            record['images'] = images
+        json.dump(record, stream)
         stream.flush()
         os.fsync(stream.fileno())
     os.chmod(temporary, 0o600)
@@ -196,6 +209,9 @@ def execute(request, config, inspect_image=image_id):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise ValueError('Another deployment owns the resource lock') from None
+        # Re-read after acquiring the lock. Never learn a new baseline from drift.
+        state = read_private_json(state_path) if state_path.exists() else {'phase': 'idle'}
+        approved = verify_current_release(previous, state, config, monitor.docker_inspect)
         previous_compose = ROOT / 'selective-previous-compose.private.yml'
         previous_compose.write_text(raw)
         os.chmod(previous_compose, 0o600)
@@ -205,31 +221,33 @@ def execute(request, config, inspect_image=image_id):
             main_verification = lambda: require_current_main(config, request)
             drain_attempted = False
             try:
-                write_state(state_path, request['release_sha'], 'staging-evidence-verified')
+                write_state(state_path, request['release_sha'], 'staging-evidence-verified', approved)
                 main_verification()
                 run_hook(config, 'selective_preflight_command', log, str(preflight_compose),
                          *(['--schema-v3'] if four_components else []))
                 verify_backup(request, read_private_json(ROOT / 'backup-receipt.private.json'))
-                write_state(state_path, request['release_sha'], 'draining')
+                write_state(state_path, request['release_sha'], 'draining', approved)
                 drain_attempted = True
                 run_hook(config, 'selective_drain_command', log)
                 main_verification()
-                write_state(state_path, request['release_sha'], 'promoting')
+                write_state(state_path, request['release_sha'], 'promoting', approved)
                 def smoke():
+                    monitor.verify_live({**approved, **images}, monitor.docker_inspect)
                     run_hook(config, 'smoke_command', log, request['release_sha'])
                 adapter._promote(client, release, adapter.DockerHealth(resource=SERVICE_RESOURCE), smoke, state_dir)
-                write_state(state_path, request['release_sha'], 'healthy')
             except adapter.ReconciliationRequired:
                 drain_attempted = False
-                write_state(state_path, request['release_sha'], 'reconciliation-required')
+                write_state(state_path, request['release_sha'], 'reconciliation-required', approved)
                 raise
             finally:
                 if drain_attempted:
                     try:
                         run_hook(config, 'selective_resume_command', log)
                     except Exception:
-                        write_state(state_path, request['release_sha'], 'reconciliation-required')
+                        write_state(state_path, request['release_sha'], 'reconciliation-required', approved)
                         raise
+            # Mark healthy only once the worker resume hook has returned.
+            write_state(state_path, request['release_sha'], 'healthy', {**approved, **images})
 
 
 def main():

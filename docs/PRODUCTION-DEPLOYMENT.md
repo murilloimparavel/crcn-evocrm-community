@@ -1,3 +1,5 @@
+> Registro histórico. O procedimento vigente para esta revisão está em [Governança e reconciliação](ENTREGA-1.md). O fluxo isolado de atualização do CRM foi retirado.
+
 # Fluxo inicial de publicação do EvoCRM
 
 ## Fluxo proposto: staging de CRM e frontend
