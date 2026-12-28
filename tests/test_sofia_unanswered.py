@@ -81,6 +81,12 @@ class UnansweredTest(unittest.TestCase):
           WHERE id=23;
         INSERT INTO conversations VALUES (30,30,0,'crcn_humano_atendendo',NULL,NULL,
           jsonb_build_object('sofia_queue_since',floor(extract(epoch FROM now()-interval '1 minute'))::bigint));
+        INSERT INTO conversations VALUES (31,31,2,'crcn_ia_conversando',4,5,NULL);
+        INSERT INTO messages VALUES
+          (501,31,1,now()-interval '6 minutes',0,false,0,'Contact',0,NULL,'Quero atendente'),
+          (502,31,1,now()-interval '5 minutes',0,false,1,'AgentBot',1,NULL,'Não consegui concluir o encaminhamento'),
+          (503,31,1,now()-interval '4 minutes',0,false,0,'Contact',0,NULL,'Fico aguardando'),
+          (504,31,1,now()-interval '3 minutes',0,false,1,'AgentBot',1,NULL,'Aguarde');
         INSERT INTO messages VALUES (500,30,1,now()-interval '2 days',0,false,0,'Contact',0,NULL,NULL);
         """
         result = subprocess.run(['psql','-XqAtw','-v','ON_ERROR_STOP=1','-h',os.environ['SOFIA_TEST_SOCKET'],
@@ -88,7 +94,9 @@ class UnansweredTest(unittest.TestCase):
                                 capture_output=True, timeout=20)
         self.assertEqual(result.returncode, 0, result.stderr)
         rows = {row['conversation']:row for row in map(json.loads,result.stdout.splitlines())}
-        self.assertEqual(set(rows), {1,2,3,4,5,10,11,12,13,14,15,17,18,19,23,24,25,29})
+        self.assertEqual(set(rows), {1,2,3,4,5,10,11,12,13,14,15,17,18,19,23,24,25,29,31})
+        self.assertFalse(rows[31]["unassigned"])
+        self.assertEqual(rows[31]["signal"], "handoff_missing")
         for key in (23,24,25,29):
             self.assertTrue(rows[key]['unassigned'])
             self.assertEqual(rows[key]['inputs'], 0)
@@ -103,7 +111,7 @@ class UnansweredTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('active|queue_overdue|2', result.stdout.splitlines())
         self.assertIn('active|unassigned|1', result.stdout.splitlines())
-        self.assertIn('active|handoff_missing|2', result.stdout.splitlines())
+        self.assertIn('active|handoff_missing|3', result.stdout.splitlines())
         self.assertEqual(rows[1]['inputs'],2)
         self.assertEqual(rows[1]['signal'],'quarantined')
         self.assertTrue(rows[2]['conflict'])
