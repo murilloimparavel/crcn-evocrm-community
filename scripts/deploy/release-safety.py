@@ -87,6 +87,17 @@ def verify_auth(doc, inspect, resource, previous=False):
             raise ValueError('Unexpected Auth baseline or unhealthy service')
 
 
+def check_anonymous_profile():
+    request = urllib.request.Request('https://crm.caldasindica.com/api/v1/profile',
+                                     headers={'User-Agent': 'EvoCRM-Healthcheck/1.0'})
+    try:
+        with urllib.request.urlopen(request, timeout=20):
+            raise ValueError('Unauthenticated profile accepted')
+    except urllib.error.HTTPError as error:
+        if error.code != 401 or error.url != request.full_url:
+            raise
+
+
 def promote_auth(api, client, hooks, request, config, check, root):
     before = hooks.stores()
     raw = client.current()
@@ -105,13 +116,9 @@ def promote_auth(api, client, hooks, request, config, check, root):
         if hooks.stores() != before:
             raise ValueError('Datastores changed')
         hooks.smoke()
-        try:
-            with urllib.request.urlopen('https://crm.caldasindica.com/api/v1/profile', timeout=20):
-                raise ValueError('Unauthenticated profile accepted')
-        except urllib.error.HTTPError as error:
-            if error.code != 401:
-                raise
+        check_anonymous_profile()
 
+    check_anonymous_profile()
     hooks.SELECTIVE_WORKERS = ('evocrm_auth_sidekiq',)
     check()
     try:

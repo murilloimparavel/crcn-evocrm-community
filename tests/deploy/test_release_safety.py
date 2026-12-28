@@ -41,3 +41,18 @@ class ReleaseSafety(unittest.TestCase):
         doc['services'][safety.AUTH[1]]['image'] = safety.PREVIOUS
         with self.assertRaises(ValueError):
             safety.verify_auth(doc, inspect, 'test')
+
+    def test_profile_requires_exact_401(self):
+        url = 'https://crm.caldasindica.com/api/v1/profile'
+        with patch.object(safety.urllib.request, 'urlopen') as fetch:
+            with self.assertRaises(ValueError):
+                safety.check_anonymous_profile()
+            req = fetch.call_args.args[0]
+            self.assertEqual(req.full_url, url)
+            self.assertEqual(req.get_header('User-agent'), 'EvoCRM-Healthcheck/1.0')
+            for code, target in [(403, url), (502, url), (401, url + '/other')]:
+                fetch.side_effect = safety.urllib.error.HTTPError(target, code, '', {}, None)
+                with self.assertRaises(safety.urllib.error.HTTPError):
+                    safety.check_anonymous_profile()
+            fetch.side_effect = safety.urllib.error.HTTPError(url, 401, '', {}, None)
+            safety.check_anonymous_profile()
