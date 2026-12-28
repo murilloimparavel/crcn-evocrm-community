@@ -58,7 +58,7 @@ jobs:
         if: inputs.phase == 'auth'
         uses: aquasecurity/trivy-action@38b337fff0a2f984d5be173c99e3f633438167ec
         with:
-          image-ref: ghcr.io/murilloimparavel/evo-auth-knowledge-release@sha256:cbda9407410fdea9413b14bc0142849d563dc005ca52ddac32e20faef6e95574
+          image-ref: ghcr.io/murilloimparavel/evo-auth-knowledge-release@sha256:135235b1e93132d02462206977fa5448f5af6ce841454bb6218f9654f48d7887
           severity: CRITICAL,HIGH
           exit-code: '1'
           ignore-unfixed: false
@@ -114,7 +114,7 @@ jobs:
           printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$RUNNER_TEMP/evocrm-ssh/known_hosts"
           printf '%s\n' "$MANIFEST" > "$RUNNER_TEMP/evocrm-ssh/request.json"
           if [[ "$PHASE" == auth ]]; then
-            sed -i '1i auth sha256:cbda9407410fdea9413b14bc0142849d563dc005ca52ddac32e20faef6e95574' "$RUNNER_TEMP/evocrm-ssh/request.json"
+            sed -i '1i auth sha256:135235b1e93132d02462206977fa5448f5af6ce841454bb6218f9654f48d7887' "$RUNNER_TEMP/evocrm-ssh/request.json"
           fi
           ssh -T -p "${DEPLOY_PORT:-22}" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes \
             -o UserKnownHostsFile="$RUNNER_TEMP/evocrm-ssh/known_hosts" -i "$RUNNER_TEMP/evocrm-ssh/key" \

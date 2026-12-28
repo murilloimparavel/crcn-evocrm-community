@@ -19,7 +19,7 @@ AUTH = ('evocrm_auth', 'evocrm_auth_sidekiq')
 REPO = 'ghcr.io/murilloimparavel/evo-auth-knowledge-release'
 PREVIOUS = REPO + ':sha-398bdeba32ed621cb31504fd4feaba6bd0ec7acf'
 PREVIOUS_ID = 'sha256:0fe08b96bb291ab15952cc014d9e30b41e6f0e908793c3c9267f7038ddc76450'
-DIGEST = 'sha256:cbda9407410fdea9413b14bc0142849d563dc005ca52ddac32e20faef6e95574'
+DIGEST = 'sha256:135235b1e93132d02462206977fa5448f5af6ce841454bb6218f9654f48d7887'
 REF = REPO + '@' + DIGEST
 
 
