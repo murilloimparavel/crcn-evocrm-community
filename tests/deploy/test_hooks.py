@@ -11,6 +11,22 @@ spec.loader.exec_module(hooks)
 
 
 class ProductionHooks(unittest.TestCase):
+    def test_worker_diagnostics_never_enter_release_receipt(self):
+        with patch.object(hooks.subprocess, 'run') as run:
+            for command in (hooks.worker_command('evocrm_auth_sidekiq', 'true'),
+                            ['docker', 'restart', 'example']):
+                hooks.run(command)
+                self.assertEqual(run.call_args.kwargs['stdout'], hooks.subprocess.DEVNULL)
+                self.assertTrue(run.call_args.kwargs['check'])
+
+    def test_parse_worker_state_after_startup_logs(self):
+        with patch.object(hooks.subprocess, 'check_output',
+                          side_effect=['INFO connected\ntrue\n', 'INFO connected\nfalse\n', 'INFO only\n']):
+            self.assertTrue(hooks.worker_quiet('example'))
+            self.assertFalse(hooks.worker_quiet('example'))
+            with self.assertRaises(RuntimeError):
+                hooks.worker_quiet('example')
+
     def test_read_only_migration_status_requires_at_least_one_applied_migration(self):
         self.assertEqual(hooks.migration_status('database: evocrm\n up 20200101000000 CreateContacts'),
                          {'applied': 1, 'pending': 0})

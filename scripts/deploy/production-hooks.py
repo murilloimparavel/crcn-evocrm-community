@@ -19,7 +19,10 @@ LOOKUP = "p=Sidekiq::ProcessSet.new.find{|x|x['hostname']==Socket.gethostname}; 
 
 
 def run(arguments, timeout=180):
-    subprocess.run(arguments, check=True, timeout=timeout)
+    # Docker exec and restart can print Sidekiq connection logs or container IDs.
+    # The restricted executor reserves stdout for the JSON deployment receipt.
+    output = subprocess.DEVNULL if arguments[:2] in (['docker', 'exec'], ['docker', 'restart']) else None
+    subprocess.run(arguments, check=True, timeout=timeout, stdout=output)
 
 
 def worker_command(name, ruby):
@@ -53,10 +56,18 @@ def drain():
         end"""), 150)
 
 
+def worker_quiet(name):
+    result = subprocess.check_output(worker_command(name, "puts(p['quiet'].to_s == 'true')"),
+                                     text=True, timeout=45)
+    value = result.strip().splitlines()[-1:]
+    if value not in (['true'], ['false']):
+        raise RuntimeError('Missing explicit worker status')
+    return value == ['true']
+
+
 def resume():
     for name in WORKERS:
-        status = subprocess.check_output(worker_command(name, "puts(p['quiet'].to_s)"), text=True).strip()
-        if status == 'true':
+        if worker_quiet(name):
             run(['docker', 'restart', name + '-' + RESOURCE], 120)
         run(worker_command(name, "abort 'worker still quiet' if p['quiet'].to_s=='true'"), 45)
 
@@ -74,8 +85,7 @@ def selective_drain():
 
 def selective_resume():
     for name in SELECTIVE_WORKERS:
-        status = subprocess.check_output(worker_command(name, "puts(p['quiet'].to_s)"), text=True, timeout=45).strip()
-        if status == 'true':
+        if worker_quiet(name):
             run(['docker', 'restart', name + '-' + RESOURCE], 120)
         run(worker_command(name, "abort 'worker still quiet' if p['quiet'].to_s=='true'"), 45)
 
