@@ -30,7 +30,7 @@ docker run -d --name "$run_id" --network none -e POSTGRES_HOST_AUTH_METHOD=trust
   -v "$volume:/var/lib/postgresql/data" "$RESTORE_POSTGRES_IMAGE" >/dev/null
 ready=false
 for _ in $(seq 1 60); do
-  if docker exec "$run_id" pg_isready -U postgres >/dev/null 2>&1; then ready=true; break; fi
+  if docker exec "$run_id" pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1; then ready=true; break; fi
   sleep 1
 done
 [[ "$ready" == true ]]
