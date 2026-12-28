@@ -54,16 +54,56 @@ class UnansweredTest(unittest.TestCase):
         UPDATE conversations SET status=0,assignee_id=NULL WHERE id=22;
         INSERT INTO messages SELECT 50+i,i,1,now()-interval '1 minute',0,false,0,'Contact',0,NULL
           FROM generate_series(20,22) i;
+        ALTER TABLE messages ADD COLUMN content text;
+        INSERT INTO conversations SELECT i,i,2,'',NULL,NULL FROM generate_series(23,29) i;
+        UPDATE conversations SET status=0 WHERE id=23;
+        UPDATE conversations SET cached_label_list='crcn_humano_atendendo' WHERE id=24;
+        UPDATE conversations SET team_id=200 WHERE id=26;
+        UPDATE conversations SET status=1 WHERE id=27;
+        INSERT INTO messages SELECT i+100,i,1,
+          CASE WHEN i=23 THEN now()-interval '12 minutes' ELSE now()-interval '2 minutes' END,
+          0,false,0,'Contact',0,NULL,NULL
+          FROM generate_series(23,29) i;
+        INSERT INTO messages SELECT i+200,i,1,
+          CASE WHEN i=23 THEN now()-interval '11 minutes' ELSE now()-interval '1 minute' END,
+          0,false,1,'AgentBot',1,NULL,
+          CASE WHEN i IN (23,24) THEN 'Recebido' WHEN i=29 THEN 'Não consegui encaminhar agora'
+          ELSE 'Preciso que a equipe confira o pagamento' END FROM generate_series(23,29) i;
+        INSERT INTO messages VALUES (401,25,1,now()-interval '45 seconds',0,false,0,'Contact',0,NULL,'Retorno?'),
+          (402,25,1,now()-interval '30 seconds',0,false,1,'AgentBot',1,NULL,'Não posso agendar.');
+        INSERT INTO messages VALUES (400,28,1,now()-interval '20 seconds',0,false,1,'User',1,NULL,'Conferido');
         INSERT INTO bot_runtime_deliveries VALUES (1,'turn_quarantined:legacy_pending',NULL),
           (2,'history_synced:conversation_gate:status',NULL),(3,'turn_quarantined:turn_quarantined',NULL),
           (15,NULL,now());
+        ALTER TABLE conversations ADD COLUMN additional_attributes jsonb;
+        UPDATE conversations SET additional_attributes = jsonb_build_object(
+          'sofia_queue_since', floor(extract(epoch FROM now()-interval '12 minutes'))::bigint)
+          WHERE id=23;
+        INSERT INTO conversations VALUES (30,30,0,'crcn_humano_atendendo',NULL,NULL,
+          jsonb_build_object('sofia_queue_since',floor(extract(epoch FROM now()-interval '1 minute'))::bigint));
+        INSERT INTO messages VALUES (500,30,1,now()-interval '2 days',0,false,0,'Contact',0,NULL,NULL);
         """
         result = subprocess.run(['psql','-XqAtw','-v','ON_ERROR_STOP=1','-h',os.environ['SOFIA_TEST_SOCKET'],
                                  '-U','postgres','-d','postgres'],input=fixture+SQL, text=True,
                                 capture_output=True, timeout=20)
         self.assertEqual(result.returncode, 0, result.stderr)
         rows = {row['conversation']:row for row in map(json.loads,result.stdout.splitlines())}
-        self.assertEqual(set(rows), {1,2,3,4,5,10,11,12,13,14,15,17,18,19})
+        self.assertEqual(set(rows), {1,2,3,4,5,10,11,12,13,14,15,17,18,19,23,24,25,29})
+        for key in (23,24,25,29):
+            self.assertTrue(rows[key]['unassigned'])
+            self.assertEqual(rows[key]['inputs'], 0)
+        self.assertEqual(rows[25]['signal'], 'handoff_missing')
+        self.assertEqual(rows[29]['signal'], 'handoff_missing')
+        self.assertEqual(rows[23]['signal'], 'queue_overdue')
+        self.assertTrue(rows[23]['queue_overdue'])
+        monitor = (ROOT / 'scripts/monitoring/sofia_monitor.sql').read_text()
+        result = subprocess.run(['psql', '-XqAtw', '-h', os.environ['SOFIA_TEST_SOCKET'],
+                                 '-U', 'postgres', '-d', 'postgres'], input=fixture+monitor,
+                                text=True, capture_output=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('active|queue_overdue|2', result.stdout.splitlines())
+        self.assertIn('active|unassigned|1', result.stdout.splitlines())
+        self.assertIn('active|handoff_missing|2', result.stdout.splitlines())
         self.assertEqual(rows[1]['inputs'],2)
         self.assertEqual(rows[1]['signal'],'quarantined')
         self.assertTrue(rows[2]['conflict'])

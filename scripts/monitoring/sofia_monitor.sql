@@ -21,35 +21,81 @@ WITH incoming AS (
       AND o.source = 0 AND NOT o.private AND o.message_type = 1
       AND o.status IN (1,2) AND o.followup_execution_id IS NULL
   )
-), batches AS (
+), unanswered AS (
   SELECT conversation_id, min(created_at) AS since, max(created_at) AS latest, count(*) AS inputs,
          bool_or(blocked) AS blocked, bool_or(gated) AS gated, bool_or(accepted) AS accepted
   FROM outstanding GROUP BY conversation_id
+), ownership_gaps AS (
+  -- An acknowledged message can still be waiting for a human owner.
+  SELECT c.id AS conversation_id, max(i.created_at) AS since, max(i.created_at) AS latest
+  FROM conversations c JOIN incoming i ON i.conversation_id = c.id
+  WHERE c.status IN (0,2) AND c.assignee_id IS NULL AND c.team_id IS NULL
+    AND NOT EXISTS (SELECT 1 FROM unanswered u WHERE u.conversation_id = c.id)
+  GROUP BY c.id
+), batches AS (
+  SELECT * FROM unanswered
+  UNION ALL
+  SELECT conversation_id, since, latest, 0, false, false, false FROM ownership_gaps
 ), snapshot AS (
   SELECT c.status, c.assignee_id, c.team_id, b.*,
+         queue.since AS queue_since,
          o.status AS outbound,
+         review.id IS NOT NULL AS payment_gap,
          regexp_split_to_array(coalesce(c.cached_label_list,''), '\s*,\s*') AS labels
   FROM batches b JOIN conversations c ON c.id = b.conversation_id
   LEFT JOIN LATERAL (
-    SELECT m.status FROM messages m WHERE m.conversation_id = c.id
+    SELECT coalesce(
+      CASE WHEN c.additional_attributes->>'sofia_queue_since' ~ '^[0-9]{10}$'
+        THEN to_timestamp((c.additional_attributes->>'sofia_queue_since')::double precision)
+      END,
+      b.since
+    ) AS since
+  ) queue ON true
+  LEFT JOIN LATERAL (
+    SELECT m.status
+    FROM messages m WHERE m.conversation_id = c.id
       AND m.created_at > b.latest AND m.created_at <= now()
       AND m.source = 0 AND NOT m.private AND m.message_type = 1
       AND m.followup_execution_id IS NULL
     ORDER BY m.created_at DESC, m.id LIMIT 1
   ) o ON true
+  -- A subsequent bot reply must not conceal a still-unrouted payment review.
+  LEFT JOIN LATERAL (
+    SELECT m.id
+    FROM messages m
+    WHERE c.status = 2 AND c.assignee_id IS NULL AND c.team_id IS NULL
+      AND m.conversation_id = c.id AND m.sender_type = 'AgentBot'
+      AND m.created_at BETWEEN now() - interval '45 days' AND now()
+      AND m.source = 0 AND NOT m.private AND m.message_type = 1
+      AND m.status IN (1,2) AND m.followup_execution_id IS NULL
+      AND (m.content ILIKE '%equipe confira o pagamento%' OR m.content ILIKE '%não consegui encaminhar%')
+      AND NOT EXISTS (
+        SELECT 1 FROM messages h WHERE h.conversation_id = c.id AND h.created_at > m.created_at
+          AND h.created_at <= now() AND h.source = 0 AND NOT h.private AND h.message_type = 1
+          AND h.sender_type = 'User' AND h.status IN (1,2) AND h.followup_execution_id IS NULL
+      )
+    LIMIT 1
+  ) review ON true
 ), classified AS (
   SELECT CASE WHEN status IN (1,3) THEN 'history' ELSE 'active' END AS bucket,
-         CASE WHEN labels @> ARRAY['crcn_humano_atendendo','crcn_ia_conversando'] THEN 'label_conflict'
-              WHEN status = 0 AND assignee_id IS NULL AND team_id IS NULL THEN 'unassigned'
+         CASE WHEN status = 0 AND assignee_id IS NULL AND team_id IS NULL
+                    AND queue_since <= now() - interval '10 minutes' THEN 'queue_overdue'
+              WHEN labels @> ARRAY['crcn_humano_atendendo','crcn_ia_conversando'] THEN 'label_conflict'
+              WHEN payment_gap THEN 'handoff_missing'
+              WHEN (status = 0 OR (status = 2 AND 'crcn_humano_atendendo' = ANY(labels)) OR payment_gap)
+               AND assignee_id IS NULL AND team_id IS NULL THEN 'unassigned'
               WHEN outbound = 3 THEN 'send_failed' WHEN outbound = 0 THEN 'sent_unconfirmed'
               WHEN blocked THEN 'quarantined' WHEN gated THEN 'history_only'
               WHEN accepted THEN 'runtime_only' ELSE 'no_delivery' END AS reason,
-         status = 0 AND assignee_id IS NULL AND team_id IS NULL AS unassigned,
+         (status = 0 OR (status = 2 AND 'crcn_humano_atendendo' = ANY(labels)) OR payment_gap)
+               AND assignee_id IS NULL AND team_id IS NULL AS unassigned,
          labels @> ARRAY['crcn_humano_atendendo','crcn_ia_conversando'] AS conflict,
-         floor(extract(epoch FROM (now() - since))/60) >= 10 AS overdue
+         floor(extract(epoch FROM (now() - (CASE WHEN status = 0 AND assignee_id IS NULL AND team_id IS NULL THEN queue_since ELSE since END)))/60) >= 10 AS overdue
   FROM snapshot
-  WHERE since <= now() - interval '10 minutes' OR blocked OR outbound = 3
-     OR (status = 0 AND assignee_id IS NULL AND team_id IS NULL)
+  WHERE (inputs > 0 AND (CASE WHEN status = 0 AND assignee_id IS NULL AND team_id IS NULL THEN queue_since ELSE since END) <= now() - interval '10 minutes') OR blocked OR (inputs > 0 AND outbound = 3)
+     OR (status = 0 AND assignee_id IS NULL AND team_id IS NULL AND queue_since <= now() - interval '10 minutes')
+     OR ((status = 0 OR (status = 2 AND 'crcn_humano_atendendo' = ANY(labels)) OR payment_gap)
+               AND assignee_id IS NULL AND team_id IS NULL AND status <> 0)
      OR (status IN (0,2) AND labels @> ARRAY['crcn_humano_atendendo','crcn_ia_conversando'])
 )
 SELECT bucket || '|' || reason || '|' || count(*)
