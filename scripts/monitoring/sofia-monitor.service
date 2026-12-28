@@ -1,0 +1,10 @@
+[Unit]
+Description=Sofia unanswered conversation aggregate monitor
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/evocrm-sofia-monitor
+ExecStart=/usr/bin/python3 /opt/evocrm-sofia-monitor/sofia_monitor.py
+SuccessExitStatus=1
+StandardOutput=journal
+StandardError=journal
