@@ -17,6 +17,11 @@ BOOKING_FIELD = ("checkout_booking", "sem_link")
 BOOKING_TRANSFER_FIELD = ("transferencia", "mensagem")
 
 POSVENDA_RULE = (
+    "Prioridade sobre roteamento_booking para conferência de pagamento. Perguntar se o pagamento caiu "
+    "não é pagamento confirmado. Sem vínculo CRM, não execute transfer_to_agent nem transfer_to_human. "
+    "Com vínculo e após reconhecimento da reserva, se pagamento.status=indisponivel e pedirem conferir "
+    "recebimento, pagar ou obter link, execute transfer_to_human para a fila, nunca transfer_to_agent. "
+    "Preserve as exceções para cancelamento, segurança de URL e dúvida específica de cartão. "
     "Primeiro consulte a reserva atual e aguarde o reconhecimento do resumo. O sim isolado não basta. "
     "Retome o pedido original. Para pedido de pagamento ou link, checkout ausente, elegivel diferente "
     "de true, URL vazia ou pagamento.status indisponivel exigem conferência. Não transfira por dúvida "
