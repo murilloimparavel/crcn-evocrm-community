@@ -27,6 +27,7 @@ def load_module(name, path):
     return module
 
 
+safety = load_module('release_safety', HERE / 'release-safety.py')
 monitor = load_module('selective_status', HERE / 'selective-status.py')
 adapter = load_module('coolify_service', HERE / 'coolify-service.py')
 selective = load_module('selective_request', HERE / 'selective-request.py')
@@ -169,7 +170,14 @@ def write_state(path, release_sha, phase, images=None):
     os.replace(temporary, path)
 
 
-def execute(request, config, inspect_image=image_id):
+def check_copy(request, config):
+    if config.get('selective_backup_policy') == 'daily-offsite-local-restore':
+        safety.verify_local(read_private_json(ROOT / 'local-restore.private.json'), safety.db_id())
+    else:
+        verify_backup(request, read_private_json(ROOT / 'backup-receipt.private.json'))
+
+
+def execute(request, config, inspect_image=image_id, auth=False):
     selective.validate(request)
     four_components = request['schema_version'] == 3
     if four_components and config.get('selective_v3_enabled') is not True:
@@ -177,11 +185,10 @@ def execute(request, config, inspect_image=image_id):
     if config.get('enabled') is not True or config.get('baseline_approved') is not True or config.get('selective_enabled') is not True:
         raise ValueError('Selective production activation and baseline are not approved')
     require_current_main(config, request)
-    backup = read_private_json(ROOT / 'backup-receipt.private.json')
+    check_copy(request, config)
     staging_receipt = read_private_json(STAGING / 'selective-receipts' / (canonical_hash(request) + '.json'))
     candidate_path = STAGING / 'selective-candidate.json'
     candidate = read_private_json(candidate_path)
-    verify_backup(request, backup)
     verify_staging(request, staging_receipt, candidate, candidate_path, inspect_image=inspect_image)
     state_path = ROOT / 'selective-deployment-state.json'
     if state_path.exists() and read_private_json(state_path).get('phase') not in ('healthy', 'idle'):
@@ -212,6 +219,22 @@ def execute(request, config, inspect_image=image_id):
         # Re-read after acquiring the lock. Never learn a new baseline from drift.
         state = read_private_json(state_path) if state_path.exists() else {'phase': 'idle'}
         approved = verify_current_release(previous, state, config, monitor.docker_inspect)
+        if auth:
+            if not four_components or config.get('approved_auth') != safety.REF:
+                raise ValueError('Auth candidate not authorized')
+            hooks = load_module('production_hooks', HERE / 'production-hooks.py')
+            write_state(state_path, request['release_sha'], 'auth-promoting', approved)
+            try:
+                safety.promote_auth(sys.modules[__name__], client, hooks, request, config,
+                                    lambda: check_copy(request, config), state_dir)
+                monitor.verify_live(approved, monitor.docker_inspect)
+            except Exception:
+                write_state(state_path, request['release_sha'], 'reconciliation-required', approved)
+                raise
+            write_state(state_path, request['release_sha'], 'healthy', approved)
+            return
+        if config.get('approved_auth'):
+            safety.verify_auth(previous, monitor.docker_inspect, SERVICE_RESOURCE)
         previous_compose = ROOT / 'selective-previous-compose.private.yml'
         previous_compose.write_text(raw)
         os.chmod(previous_compose, 0o600)
@@ -225,7 +248,7 @@ def execute(request, config, inspect_image=image_id):
                 main_verification()
                 run_hook(config, 'selective_preflight_command', log, str(preflight_compose),
                          *(['--schema-v3'] if four_components else []))
-                verify_backup(request, read_private_json(ROOT / 'backup-receipt.private.json'))
+                check_copy(request, config)
                 write_state(state_path, request['release_sha'], 'draining', approved)
                 drain_attempted = True
                 run_hook(config, 'selective_drain_command', log)
@@ -257,11 +280,12 @@ def main():
     raw = sys.stdin.read(4097)
     if len(raw) > 4096:
         raise ValueError('Release manifest too large')
-    request = selective.parse(raw)
+    auth = raw.startswith('auth ' + safety.DIGEST + '\n')
+    request = selective.parse(raw.split('\n', 1)[1] if auth else raw)
     config = executor.read_private(ROOT / 'config.json')
-    execute(request, config)
+    execute(request, config, auth=auth)
     print(json.dumps({'release_sha': request['release_sha'], 'result': 'healthy',
-                      'services': sorted(selective.target_images(request))}, sort_keys=True))
+                      'services': sorted(safety.AUTH if auth else selective.target_images(request))}, sort_keys=True))
 
 
 if __name__ == '__main__':

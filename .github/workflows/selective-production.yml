@@ -7,8 +7,13 @@ on:
         description: Successful auto-release run for the current main commit
         required: true
         type: string
+      phase:
+        description: Service group to promote
+        type: choice
+        options: [integrated, auth]
+        default: integrated
       confirm_production:
-        description: Type deploy to promote CRM, Sidekiq, frontend, Processor and Runtime
+        description: Type deploy to promote the selected group
         required: true
         type: string
 
@@ -49,6 +54,14 @@ jobs:
         with:
           ref: ${{ steps.run.outputs.sha }}
           persist-credentials: false
+      - name: Scan isolated EvoAuth candidate
+        if: inputs.phase == 'auth'
+        uses: aquasecurity/trivy-action@38b337fff0a2f984d5be173c99e3f633438167ec
+        with:
+          image-ref: ghcr.io/murilloimparavel/evo-auth-knowledge-release@sha256:cbda9407410fdea9413b14bc0142849d563dc005ca52ddac32e20faef6e95574
+          severity: CRITICAL,HIGH
+          exit-code: '1'
+          ignore-unfixed: false
       - name: Download verified candidate metadata
         env:
           GH_TOKEN: ${{ github.token }}
@@ -84,6 +97,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_SHA: ${{ needs.preflight.outputs.release_sha }}
+          PHASE: ${{ inputs.phase }}
           MANIFEST: ${{ needs.preflight.outputs.manifest }}
           DEPLOY_KEY: ${{ secrets.DEPLOY_EXECUTOR_KEY }}
           DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_EXECUTOR_KNOWN_HOSTS }}
@@ -99,9 +113,12 @@ jobs:
           printf '%s\n' "$DEPLOY_KEY" > "$RUNNER_TEMP/evocrm-ssh/key"
           printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$RUNNER_TEMP/evocrm-ssh/known_hosts"
           printf '%s\n' "$MANIFEST" > "$RUNNER_TEMP/evocrm-ssh/request.json"
+          if [[ "$PHASE" == auth ]]; then
+            sed -i '1i auth sha256:cbda9407410fdea9413b14bc0142849d563dc005ca52ddac32e20faef6e95574' "$RUNNER_TEMP/evocrm-ssh/request.json"
+          fi
           ssh -T -p "${DEPLOY_PORT:-22}" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes \
             -o UserKnownHostsFile="$RUNNER_TEMP/evocrm-ssh/known_hosts" -i "$RUNNER_TEMP/evocrm-ssh/key" \
             "evocrm-deploy@$DEPLOY_HOST" selective-promote < "$RUNNER_TEMP/evocrm-ssh/request.json" > "$RUNNER_TEMP/evocrm-ssh/receipt.json"
-          jq -e --arg sha "$RELEASE_SHA" '.release_sha == $sha and .result == "healthy" and (.services | sort == ["evocrm_bot_runtime", "evocrm_crm", "evocrm_crm_sidekiq", "evocrm_frontend", "evocrm_processor"])' \
+          jq -e --arg phase "$PHASE" --arg sha "$RELEASE_SHA" '.release_sha == $sha and .result == "healthy" and (.services | sort == (if $phase == "auth" then ["evocrm_auth", "evocrm_auth_sidekiq"] else ["evocrm_bot_runtime", "evocrm_crm", "evocrm_crm_sidekiq", "evocrm_frontend", "evocrm_processor"] end))' \
             "$RUNNER_TEMP/evocrm-ssh/receipt.json" >/dev/null
           echo "Selective production promotion verified for $RELEASE_SHA"
