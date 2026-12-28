@@ -38,7 +38,8 @@ WITH incoming AS (
   -- An acknowledged message can still be waiting for a human owner.
   SELECT c.id AS conversation_id, max(i.created_at) AS since, max(i.created_at) AS latest
   FROM conversations c JOIN incoming i ON i.conversation_id = c.id
-  WHERE c.status IN (0,2) AND c.assignee_id IS NULL AND c.team_id IS NULL
+  WHERE ((c.status IN (0,2) AND c.assignee_id IS NULL AND c.team_id IS NULL)
+         OR (c.status = 2 AND 'crcn_ia_conversando' = ANY(regexp_split_to_array(c.cached_label_list, '\s*,\s*'))))
     AND NOT EXISTS (SELECT 1 FROM unanswered u WHERE u.conversation_id = c.id)
   GROUP BY c.id
 ), batches AS (
@@ -71,12 +72,14 @@ WITH incoming AS (
   LEFT JOIN LATERAL (
     SELECT m.id
     FROM messages m
-    WHERE c.status = 2 AND c.assignee_id IS NULL AND c.team_id IS NULL
+    WHERE c.status = 2
       AND m.conversation_id = c.id AND m.sender_type = 'AgentBot'
       AND m.created_at BETWEEN now() - make_interval(days => :'lookback_days'::int) AND now()
       AND m.source = 0 AND NOT m.private AND m.message_type = 1
       AND m.status IN (1,2) AND m.followup_execution_id IS NULL
-      AND (m.content ILIKE '%equipe confira o pagamento%' OR m.content ILIKE '%não consegui encaminhar%')
+      AND ((c.assignee_id IS NULL AND c.team_id IS NULL AND m.content ILIKE '%equipe confira o pagamento%')
+           OR m.content ILIKE '%não consegui encaminhar%'
+           OR m.content ILIKE '%não consegui concluir o encaminhamento%')
       AND NOT EXISTS (
         SELECT 1 FROM messages h WHERE h.conversation_id = c.id AND h.created_at > m.created_at
           AND h.created_at <= now() AND h.source = 0 AND NOT h.private AND h.message_type = 1
@@ -109,6 +112,7 @@ WHERE (inputs > 0 AND (CASE WHEN status = 0 AND assignee_id IS NULL AND team_id 
    OR blocked OR (inputs > 0 AND outbound = 3)
    OR (status = 0 AND assignee_id IS NULL AND team_id IS NULL
                AND queue_since <= now() - make_interval(mins => :'sla_minutes'::int))
+   OR payment_gap
    OR ((status = 0 OR (status = 2 AND 'crcn_humano_atendendo' = ANY(labels)) OR payment_gap)
                AND assignee_id IS NULL AND team_id IS NULL AND status <> 0)
    OR (status IN (0,2) AND labels @> ARRAY['crcn_humano_atendendo','crcn_ia_conversando'])

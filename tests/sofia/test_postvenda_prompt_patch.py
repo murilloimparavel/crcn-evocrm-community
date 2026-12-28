@@ -46,6 +46,8 @@ regra = "preservar pipeline"
                 self.assertTrue(changed)
                 self.assertFalse(changed_again)
                 self.assertEqual(once, twice)
+                self.assertNotIn("indique o canal oficial", once)
+                self.assertIn("Nunca redirecione", once)
                 self.assertIsInstance(tomllib.loads(once), dict)
 
     def test_only_approved_scalar_changes_and_transfer_contract_is_preserved(self):
@@ -53,6 +55,7 @@ regra = "preservar pipeline"
         patched, _ = patch_module.patch_instruction(patch_module.BOOKING_NAME, self.booking)
         new = tomllib.loads(patched)
         expected = patch_module._replace_document_value(old, patch_module.BOOKING_FIELD, patch_module.BOOKING_RULE)
+        expected["prioridade_fila_humana"] = patch_module.BOOKING_PRIORITY
         self.assertEqual(expected, new)
         self.assertEqual(old["transferencia"], new["transferencia"])
         self.assertIn("transfer_to_agent apenas uma vez", new["checkout_booking"]["sem_link"])
