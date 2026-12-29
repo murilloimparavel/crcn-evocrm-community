@@ -1,0 +1,15 @@
+[Unit]
+Description=Sofia processor pressure and delivery failures
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -B /opt/evocrm-sofia-monitor/sofia_pressure.py
+TimeoutStartSec=40
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+StandardOutput=journal
+StandardError=journal
+SyslogLevel=warning
