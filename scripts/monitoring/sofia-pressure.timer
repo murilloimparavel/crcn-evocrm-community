@@ -1,0 +1,10 @@
+[Unit]
+Description=Check Sofia processor pressure every two minutes
+
+[Timer]
+OnActiveSec=10s
+OnUnitActiveSec=2min
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target
