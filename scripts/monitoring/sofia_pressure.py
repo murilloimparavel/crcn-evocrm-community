@@ -3,6 +3,7 @@
 import subprocess
 import sys
 from collections import Counter
+from pathlib import Path
 
 STACK = 'tzbydmxtjuilf4xq2gow9gcs'
 LIMITS = dict(pool_timeout=1, limiter_failure=1, history_429=3, agent_401=1,
@@ -29,6 +30,21 @@ def measure(service, lines):
     return result
 
 
+def delivery_summary():
+    sql = Path(__file__).with_name('sofia_delivery.sql').read_text()
+    result = subprocess.run(
+        ['docker', 'exec', '-i', f'postgres-{STACK}', 'sh', '-c',
+         'exec psql -XqAtw -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d evocrm'],
+        input=sql, capture_output=True, text=True, timeout=8, check=True)
+    counts = dict.fromkeys(('sent', 'delivered', 'read', 'failed', 'left_bot', 'waiting', 'waiting_over_5m'), 0)
+    for line in result.stdout.splitlines():
+        key, _, value = line.partition('|')
+        if key not in counts or not value.isdigit():
+            raise ValueError('Unexpected summary')
+        counts[key] = int(value)
+    return counts
+
+
 def main():
     counts = Counter()
     for service in ('processor', 'crm_sidekiq', 'bot_runtime'):
@@ -43,6 +59,13 @@ def main():
             return 2
     alerts = [name for name, limit in LIMITS.items() if counts[name] >= limit]
     print('sofia-pressure ' + ' '.join(f'{key}={counts[key]}' for key in LIMITS), flush=True)
+    try:
+        delivery = delivery_summary()
+    except (ValueError, OSError, subprocess.SubprocessError):
+        print('sofia-pressure delivery_check_failed', file=sys.stderr)
+        return 2
+    print('sofia-delivery ' + ' '.join(f'{key}={n}' for key, n in delivery.items()), flush=True)
+    alerts.extend(key for key in ('failed', 'waiting_over_5m') if delivery[key])
     if alerts:
         print('sofia-pressure alert=' + ','.join(alerts), file=sys.stderr)
     return int(bool(alerts))
